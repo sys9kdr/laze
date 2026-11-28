@@ -120,9 +120,10 @@ function M.compile(specs, opts)
 end
 
 ---@param compiled LazeCompiled
----@param opts? { on_load?: fun(id: string, time_ms: number), on_fail?: fun(id: string, err: string) }
+---@param opts? { on_load?: fun(id: string, time_ms: number), on_fail?: fun(id: string, err: string), loader?: LazeLoader }
 ---@return LazePlan
 function M.build_plan(compiled, opts)
+	-- opts.loader (default: a fresh instance) owns this plan's load state; setup() passes the shared one.
 	return plan.build_plan(compiled, opts)
 end
 
@@ -147,6 +148,17 @@ function M.setup(specs, opts)
 			builds[entry.pkg] = entry.build
 		end
 	end
+	-- Pack specs carry the directory name (`pkg`), which can differ from the registry id; PackChanged delivers it.
+	local pkg_to_id = {}
+	for id, entry in pairs(compiled.registry) do
+		if entry.pkg then
+			pkg_to_id[entry.pkg] = id
+		end
+	end
+	-- One load-state owner per process (issue #93): the plan registers its load entry points on it, and the
+	-- PackChanged handler reaches them through it, so `:`-builds load through the plan machinery instead of
+	-- sourcing beside it.
+	local loader = require("laze.internal.loader").shared()
 	local adding = false
 	local add_started_builds = false
 	if next(builds) then
@@ -161,54 +173,38 @@ function M.setup(specs, opts)
 				if not build then
 					return
 				end
+				local ctx = { name = data.spec.name, dir = data.path, spec = data.spec }
 				local impl = require("laze.internal.build")
-				-- Activate only when a `:` item exists: its command is defined by plugin/, which must be sourced
-				-- before the command runs (`:packadd`, not `packadd!`). On a fresh startup Neovim's plugin phase
-				-- sources plugin/ once more — that is also what lazy.nvim's build-time Loader.load does, and real
-				-- plugin files guard themselves. Shell and function items run without activation: putting a lazy
-				-- plugin on 'runtimepath' here would let the startup phase source it, behaving eager on first run.
-				-- Check the resolved dir, not PackChanged's `active` flag: laze registers lazy plugins with a no-op
-				-- load, so vim.pack reports them active on update while their plugin/ is still unsourced.
-				if impl.needs_activation(build) then
-					local activated = false
-					for _, p in ipairs(vim.opt.rtp:get()) do
-						if p == data.path then
-							activated = true
-							break
-						end
-					end
-					if not activated then
-						pcall(vim.cmd.packadd, data.spec.name)
-						-- Verify against the resolved dir: `:packadd` resolves by name through a glob that silently
-						-- skips a pkg dir containing glob magic. Fall back to the exact path and source plugin/ by hand.
-						for _, p in ipairs(vim.opt.rtp:get()) do
-							if p == data.path then
-								activated = true
-								break
-							end
-						end
-						if not activated then
-							vim.opt.rtp:prepend(data.path)
-							impl.source_plugin_files(data.path)
-						end
-					end
+				-- Only `:` items need the plugin loaded (their commands are defined by plugin/); the load runs through
+				-- the plan (activate + source + config — issue #93). Shell and function items run without activation:
+				-- putting a lazy plugin on 'runtimepath' during a fresh startup would let Neovim's plugin phase source
+				-- it, behaving eager on first run. An update re-runs the load of an already-loaded plugin: the code
+				-- changed, so sourcing and config replay.
+				if not impl.needs_activation(build) then
+					add_started_builds = add_started_builds or adding
+					impl.run(build, ctx)
+					return
 				end
-				add_started_builds = add_started_builds or adding
-				impl.run(build, { name = data.spec.name, dir = data.path, spec = data.spec })
+				local id = pkg_to_id[data.spec.name]
+				if adding then
+					-- Inside setup()'s vim.pack.add: no plan exists yet to run the load, so queue; setup flushes once
+					-- the new plan has registered its api. Firing the `:` items during the add would also require their
+					-- commands, which the queued load defines only after it.
+					add_started_builds = true
+					loader:queue_build({ id = id, dir = data.path, build = build, ctx = ctx })
+					return
+				end
+				if id and loader.api then
+					loader.api.load_for_build(id, data.path, data.kind == "update")
+				end
+				impl.run(build, ctx)
 			end,
 		})
 	end
 
 	-- Eager plugins get the runtimepath entry at setup (`load = false`, i.e. `:packadd!`) so the startup plugin phases
 	-- source their files; their init/config still run via the plan. Lazy plugins get a no-op `load` so they stay off the
-	-- runtimepath until a trigger fires — a plain add() would `:packadd` everything and defeat lazy loading. Pack specs
-	-- carry the directory name (`pkg`), which can differ from the registry id.
-	local pkg_to_id = {}
-	for id, entry in pairs(compiled.registry) do
-		if entry.pkg then
-			pkg_to_id[entry.pkg] = id
-		end
-	end
+	-- runtimepath until a trigger fires — a plain add() would `:packadd` everything and defeat lazy loading.
 	-- Resolve verdicts before touching vim.pack: a disabled plugin is never
 	-- installed. The plan reuses these instead of re-evaluating the hooks.
 	local data_dir = vim.fn.stdpath("data")
@@ -239,8 +235,22 @@ function M.setup(specs, opts)
 		require("laze.internal.build").wait()
 	end
 
-	local plan_opts = vim.tbl_extend("force", opts, { enabled_ok = enabled_ok, cond_ok = cond_ok })
-	plan.build_plan(compiled, plan_opts)()
+	-- Two steps: building the plan registers its load entry points on the loader, which releases the `:`-builds the
+	-- adds above queued. Flushing before running the plan keeps "the build ran before anything loads" — and its
+	-- shell items still finish before the plan loads plugins (same wait as for inline-started builds).
+	local plan_opts = vim.tbl_extend("force", opts, { enabled_ok = enabled_ok, cond_ok = cond_ok, loader = loader })
+	local plan_fn = plan.build_plan(compiled, plan_opts)
+	local queued_builds = loader:drain_builds()
+	for _, ev in ipairs(queued_builds) do
+		if ev.id then
+			loader.api.load_for_build(ev.id, ev.dir, false)
+		end
+		require("laze.internal.build").run(ev.build, ev.ctx)
+	end
+	if #queued_builds > 0 then
+		require("laze.internal.build").wait()
+	end
+	plan_fn()
 	last_setup = { specs = specs, opts = opts, compiled = compiled }
 	return compiled
 end
@@ -259,9 +269,9 @@ function M.get_compiled()
 end
 
 --- Re-run the last setup(): recompile, re-add to vim.pack (idempotent for
---- existing installs), rebuild all triggers, run a fresh plan. Eager plugins
---- re-load with fresh state, so their init/config and plugin files run again:
---- treat it as a restart of the plugin stack. For dev loops.
+--- existing installs), rebuild all triggers, run a fresh plan. Load state persists (issue #93): plugins that
+--- already sourced are not sourced or configured again — this is a plan rebuild, not a plugin-stack restart.
+--- Use `M.reload(name)` to force one plugin's load (re-source, config runs again). For dev loops.
 ---@param new_specs? LazeSpec[] Optional override; defaults to the last setup() specs. The last setup's opts
 ---(dev path, hooks, ...) always carry over — the override replaces specs, not configuration.
 ---@return LazeCompiled?
@@ -274,6 +284,24 @@ function M.reload_all(new_specs)
 		return nil
 	end
 	return M.setup(last_setup.specs, last_setup.opts)
+end
+
+--- Force one plugin's load: re-source its plugin/, ftdetect/ and after/plugin files and run its config again —
+--- the explicit entry for a config that failed (warn-only) or a sourced file that changed (issue #93). The id is
+--- the spec name; a plugin that never loaded is simply loaded. No-op without a preceding setup().
+---@param name string
+---@return boolean ok
+function M.reload(name)
+	local compiled = last_setup and last_setup.compiled
+	if not compiled then
+		require("laze.internal.diag").warn("reload: no setup has run yet")
+		return false
+	end
+	if not compiled.registry[name] then
+		require("laze.internal.diag").warn(("reload: unknown plugin %s"):format(name))
+		return false
+	end
+	return require("laze.internal.loader").shared().api.load_for_build(name, nil, true)
 end
 
 return M

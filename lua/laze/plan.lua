@@ -1,5 +1,7 @@
 -- Accepted perf items: docs/internal/performance.md.
 
+local loader_lib = require("laze.internal.loader")
+
 -- Module-level so a rebuilt plan clears the previous plan's preload entries instead of stacking stale trigger closures.
 local installed_preloads = {}
 
@@ -116,7 +118,7 @@ local function modules_array(entry)
 end
 
 ---@param compiled LazeCompiled
----@param opts? { on_load?: fun(id: string, time_ms: number), on_fail?: fun(id: string, err: string), enabled_ok?: table<string, boolean>, cond_ok?: table<string, boolean> }
+---@param opts? { on_load?: fun(id: string, time_ms: number), on_fail?: fun(id: string, err: string), enabled_ok?: table<string, boolean>, cond_ok?: table<string, boolean>, loader?: LazeLoader }
 ---@return LazePlan
 local function build_plan(compiled, opts)
 	opts = opts or {}
@@ -125,14 +127,13 @@ local function build_plan(compiled, opts)
 	local registry = compiled.registry
 	local routes = compiled.routes
 	local data_dir = vim.fn.stdpath("data")
+	-- Load state lives in the loader, not in this closure: setup() passes the shared instance so a plan rebuild
+	-- (:Laze reload) keeps sourced plugins sourced; direct build_plan callers get a fresh one per plan.
+	local loader = opts.loader or loader_lib.new()
 	-- Lazy pkg -> opt dir cache. Invalidated by this plan's only 'runtimepath' mutations (the dir prepend and the
 	-- `:packadd!` fallback). A miss is always safe; closure-local because reload_all() rebuilds it. See
 	-- docs/internal/performance.md.
 	local rtp_index = nil
-	local loaded = {}
-	local startup_pending = {}
-	local startup_pending_order = {}
-	local startup_finalizer_installed = false
 	local startup_cmd_calls = {}
 	-- Inside a startup plugin.load(), a dependency loads with its dependent instead of deferring to VimEnter: lazy.nvim
 	-- recurses into deps within load(), so a non-lazy dep is configured before the eager plugin (measured at 306a055).
@@ -212,11 +213,19 @@ local function build_plan(compiled, opts)
 		return type(entry_opts) == "table" and entry_opts or {}
 	end
 
-	-- `partial` runs the hooks but keeps the plugin pending_startup, for a startup require() that needs a configured
-	-- plugin now. Hooks run once; the VimEnter finalizer then only marks it loaded.
+	-- `partial` runs the hooks but keeps the plugin pending for the finalizer, for a startup require() that needs a
+	-- configured plugin now. Hooks run once; the VimEnter finalizer then only sources and marks it done.
+	-- Former `loaded[id] == "pending_startup"` predicate: sourcing and hooks wait for the VimEnter finalizer.
+	local function waits_for_finalizer(r)
+		return r ~= nil and r.pending ~= nil and not r.hooks and not r.failed
+	end
+
 	local function run_hooks(id, entry, start, plugin_dir, hook_opts)
+		local r = loader:record(id)
 		local function mark_failed(err)
-			loaded[id] = "failed"
+			-- Terminal for the deferral too (the former `loaded[id] = "failed"` overwrote pending_startup): the
+			-- finalizer must not re-run a load that already threw. processed already blocks re-entry.
+			r.failed = true
 			if not entry.silent then
 				require("laze.internal.diag").warn("failed to load " .. id .. ": " .. tostring(err))
 			end
@@ -230,10 +239,10 @@ local function build_plan(compiled, opts)
 			opts = entry.opts,
 			lazy = not entry.eager,
 		}
-		local pending = startup_pending[id]
+		local pending = r.pending
 		if pending and pending.hooks_ran then
 			if not (hook_opts and hook_opts.partial) then
-				loaded[id] = true
+				r.hooks = true
 				if on_load and start then
 					on_load(id, (vim.uv.hrtime() - start) / 1e6)
 				end
@@ -285,7 +294,7 @@ local function build_plan(compiled, opts)
 		if pending then
 			pending.hooks_ran = true
 		end
-		loaded[id] = true
+		r.hooks = true
 		if on_load and start then
 			on_load(id, (vim.uv.hrtime() - start) / 1e6)
 		end
@@ -296,24 +305,26 @@ local function build_plan(compiled, opts)
 	-- state stays in this closure.
 	---@param id string
 	local function partial_hooks(id)
-		local pending = loaded[id] == "pending_startup" and startup_pending[id]
-		if pending and not pending.hooks_ran then
-			run_hooks(id, pending.entry, pending.start, pending.dir, { partial = true })
+		local r = loader.by_id[id]
+		if waits_for_finalizer(r) then
+			run_hooks(id, r.pending.entry, r.pending.start, r.pending.dir, { partial = true })
 		end
 	end
 
 	local function finalize_startup_pending()
 		local ft_ids = routes.fts[vim.bo.filetype]
 		local finalized_ft = false
-		for _, id in ipairs(startup_pending_order) do
-			local pending = startup_pending[id]
-			if pending and loaded[id] == "pending_startup" then
+		for _, id in ipairs(loader.pending_order) do
+			local r = loader.by_id[id]
+			if waits_for_finalizer(r) then
+				local pending = r.pending
 				-- `:packadd!` left these unsourced. Packs present before Neovim's startup plugin/ phase are sourced by it; only
 				-- late additions need manual sourcing.
 				if pending.dir and pending.source_later then
 					source_glob(pending.dir, "/plugin/**/*.{lua,vim}")
 					source_glob(pending.dir, "/ftdetect/*.{lua,vim}")
 					source_after_plugin(pending.dir)
+					r.sourced = true
 				end
 				run_hooks(id, pending.entry, pending.start, pending.dir)
 				if ft_ids then
@@ -335,7 +346,8 @@ local function build_plan(compiled, opts)
 	---@param activate_only? boolean Pass 1 of a post-startup tree load: activate the dir, defer sourcing and hooks (see load_with_deps).
 	---@return boolean ok, { start: number?, dir: string? }? ctx
 	local function load_plugin(id, activate_only)
-		if loaded[id] then
+		local r = loader.by_id[id]
+		if r and r.processed then
 			return false
 		end
 
@@ -351,7 +363,8 @@ local function build_plan(compiled, opts)
 		end
 
 		local start = on_load and vim.uv.hrtime() or nil
-		loaded[id] = true
+		r = loader:record(id)
+		r.processed = true
 
 		-- Activation: make plugin/, ftdetect/ and after/plugin/ reachable. During startup, Neovim's own phases source them,
 		-- so only add the dir to 'runtimepath' (`:packadd!`); a full `:packadd` would source plugin/ a second time. After
@@ -434,6 +447,8 @@ local function build_plan(compiled, opts)
 			end
 		end
 
+		r.activated = plugin_dir ~= nil
+
 		if activate_only then
 			-- Pass 1 of a post-startup tree load: return the sourcing data and let finish_plugin run
 			-- once every directory of the tree is on 'runtimepath'.
@@ -443,17 +458,16 @@ local function build_plan(compiled, opts)
 		-- Inside an eager plugin's startup load (issue #42): deferring this
 		-- dependency to VimEnter would configure the parent before it.
 		if during_startup and eager_depth == 0 and not entry.eager then
-			loaded[id] = "pending_startup"
-			startup_pending[id] = {
+			r.pending = {
 				entry = entry,
 				dir = plugin_dir,
 				start = start,
 				hooks_ran = false,
 				source_later = force_source_later or startup_plugin_phase_started,
 			}
-			table.insert(startup_pending_order, id)
-			if not startup_finalizer_installed then
-				startup_finalizer_installed = true
+			table.insert(loader.pending_order, id)
+			if not loader.finalizer_installed then
+				loader.finalizer_installed = true
 				vim.api.nvim_create_autocmd("VimEnter", { once = true, callback = finalize_startup_pending })
 			end
 			return false
@@ -466,7 +480,7 @@ local function build_plan(compiled, opts)
 		end
 
 		run_hooks(id, entry, start, plugin_dir)
-		return loaded[id] == true
+		return r.hooks == true
 	end
 
 	-- Pass 2 of a post-startup tree load: source the runtime files and run hooks for a plugin that
@@ -474,14 +488,16 @@ local function build_plan(compiled, opts)
 	local function finish_plugin(id, entry, ctx)
 		if ctx.dir then
 			source_plugin_files(ctx.dir)
+			loader.by_id[id].sourced = true
 		end
 		run_hooks(id, entry, ctx.start, ctx.dir)
-		return loaded[id] == true
+		return loader.by_id[id].hooks == true
 	end
 
 	local function load_with_deps(id)
-		-- Any assigned state means already processed or deferred.
-		if loaded[id] then
+		-- Any processed record means already loaded or deferred.
+		local r = loader.by_id[id]
+		if r and r.processed then
 			return false
 		end
 
@@ -513,7 +529,8 @@ local function build_plan(compiled, opts)
 			if i <= #deps then
 				cursor[depth] = i + 1
 				local dep = deps[i]
-				if not loaded[dep] then
+				local dep_r = loader.by_id[dep]
+				if not (dep_r and dep_r.processed) then
 					local has_cycle = false
 					for j = 1, depth do
 						if stack[j] == dep then
@@ -545,8 +562,66 @@ local function build_plan(compiled, opts)
 				finish_plugin(node.id, node.entry, node.ctx)
 			end
 		end
-		return loaded[id] == true
+		r = loader.by_id[id]
+		return r ~= nil and r.hooks == true
 	end
+
+	-- The PackChanged build path and `:Laze reload <name>` (issue #93): run the plugin's load through this plan —
+	-- activate, source, config — so a build never sources outside the load machinery and leaving config behind.
+	-- Never `:packadd`: it resolves by basename through a glob across 'packpath', skipping a dir containing glob
+	-- magic; this path always has the exact dir. Startup installs double-source plugin/ (Neovim's plugin phase
+	-- sources dirs added during startup) — accepted, same window as before, real plugin files self-guard.
+	-- V1 scope: sources the plugin dir's own three runtime dirs; an `after` tree is not sourced dep-first here
+	-- (documented in docs/internal/startup-lazy-activation.md).
+	---@param id string
+	---@param dir? string Exact plugin dir (PackChanged's data.path); falls back to the registry entry.
+	---@param force? boolean Re-run a load that already ran: re-source and re-run config (update / explicit reload).
+	---@return boolean ran
+	local function load_for_build(id, dir, force)
+		local entry = registry[id]
+		if not (entry and enabled_ok[id] and cond_ok[id]) then
+			return false
+		end
+		local r = loader.by_id[id]
+		if r and r.processed and not force then
+			return false
+		end
+		if not dir then
+			dir = entry.dir
+			if not dir and entry.pkg then
+				-- The registry entry exists once vim.pack has installed it; a missing dir is reported by the build.
+				local found =
+					vim.fn.glob(glob_escape(data_dir .. "/site/pack/") .. "*/opt/" .. glob_escape(entry.pkg), false, true)
+				dir = found[1]
+			end
+		end
+		local start = on_load and vim.uv.hrtime() or nil
+		r = loader:record(id)
+		r.processed = true
+		r.failed = nil
+		-- A forced re-load supersedes the startup deferral: this path sources and runs the hooks right now.
+		r.pending = nil
+		if dir then
+			local on_rtp = false
+			for _, p in ipairs(vim.opt.rtp:get()) do
+				if p == dir then
+					on_rtp = true
+					break
+				end
+			end
+			if not on_rtp then
+				vim.opt.rtp:prepend(dir)
+				rtp_index = nil
+			end
+			r.activated = true
+			source_plugin_files(dir)
+			r.sourced = true
+		end
+		run_hooks(id, entry, start, dir)
+		return r.hooks == true
+	end
+
+	loader:register_api({ load_for_build = load_for_build })
 
 	-- Module triggers are package.preload entries, not a _G.require wrapper:
 	-- unrelated requires are untouched, nothing global is mutated, and each
