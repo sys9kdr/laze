@@ -74,7 +74,7 @@ end, {
 
 ```lua
 vim.api.nvim_create_user_command("LazeReloadAll", function()
-  laze.reload_all()   -- rebuild the plan; re-load eager plugins (dev loop)
+  laze.reload_all()   -- rebuild the plan; load state is kept (no re-source/re-config)
 end, { desc = "Reload all plugins (fresh plan)" })
 ```
 
