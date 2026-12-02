@@ -27,12 +27,14 @@ One command with subcommands (lazy.nvim-style, tab-completed):
 
 | Subcommand     | Effect                                                      |
 | --- | --- |
-| `:Laze update` | `vim.pack.update()` for managed plugins                     |
-| `:Laze clean`  | list managed plugins missing from the last setup (dry-run)  |
-| `:Laze clean!` | delete them via `vim.pack.del` (inactive only)              |
-| `:Laze health` | per-plugin setup/compile/install report                     |
-| `:Laze reload` | re-run the last `setup()` (dev loop)                        |
+| `:Laze update`     | `vim.pack.update()` for managed plugins                    |
+| `:Laze clean`      | list managed plugins missing from the last setup (dry-run) |
+| `:Laze clean!`     | delete them via `vim.pack.del` (inactive only)             |
+| `:Laze health`     | per-plugin setup/compile/install report                    |
+| `:Laze reload`     | re-run the last `setup()` (dev loop); keeps load state     |
+| `:Laze reload <n>` | force plugin `n`'s load: re-source `plugin/`, run `config` |
 
+`:Laze reload` rebuilds the plan — specs recompile, triggers rewire — but keeps load state: plugins that already sourced are not sourced or configured again (issue #93). `:Laze reload <name>` is the explicit per-plugin retry: it re-sources that plugin's `plugin/` files and runs its `config` again, the way lazy.nvim's `:Lazy reload <name>` does.
 `:Laze clean` without `!` never deletes — it prints the stale names so you can check them first.
 The desired set is exactly the specs from the last `setup()`; laze itself is never reported, so it does not need to appear in its own specs.
 `clean` unions `vim.pack.get()` with the lockfile (`'packlockfile'` on nightlies, `$XDG_CONFIG_HOME/nvim/nvim-pack-lock.json` on 0.12). A failed or declined lockfile-driven install can leave `vim.pack` hiding an entry for the rest of the session without rewriting the file ([neovim/neovim#42971](https://github.com/neovim/neovim/issues/42971)); those names are still reported, but they are never passed to `vim.pack.del` (it would throw) — simplify your specs, restart, and run `clean!` again to remove them.

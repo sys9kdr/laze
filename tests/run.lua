@@ -2786,10 +2786,12 @@ if not fast_only then
 	vim.fn.delete(root, "rf")
 end
 
--- build: PackChanged → string/:cmd/function build forms, plus lazy-plugin activation gating (shell items must not
--- put the plugin on 'runtimepath', `:` items must source plugin/ so their command exists). The first plugin uses a
--- DOTTED directory name so id ("laze-build-test") != pack name ("laze-build-test.nvim") — a regression guard for the
--- builds map being keyed by pkg instead of registry id. Skipped under `fast` (needs a spawned session + git installs).
+-- build: PackChanged → string/:cmd/function build forms, plus lazy-plugin load gating (shell items must not
+-- put the plugin on 'runtimepath', `:` items must run the plugin's load through the plan machinery: plugin/ sourced
+-- so their command exists AND config runs — a build-path source outside the load machinery used to skip config,
+-- issue #93). The first plugin uses a DOTTED directory name so id ("laze-build-test") != pack name
+-- ("laze-build-test.nvim") — a regression guard for the builds map being keyed by pkg instead of registry id.
+-- Skipped under `fast` (needs a spawned session + git installs).
 if not fast_only then
 	local root = vim.fn.tempname() .. "_lazebuild"
 	vim.fn.mkdir(root, "p")
@@ -2824,8 +2826,8 @@ if not fast_only then
 	local fnrepo = make_repo("buildfn", { ["plugin/f.lua"] = "" })
 	local listrepo = make_repo("buildlist", { ["plugin/l.lua"] = "" })
 	-- Lazy builds: a shell item must NOT activate the plugin (on a fresh startup Neovim's plugin phase would
-	-- source a plugin put on 'runtimepath' by the build, making it behave eager), while a `:` item must
-	-- (its command is defined by plugin/ and has to exist when the build runs — E492 before the fix).
+	-- source a plugin put on 'runtimepath' by the build, making it behave eager), while a `:` item must load it
+	-- through the load machinery (command defined by plugin/ when the build runs, config ran — issue #93).
 	local lazyshell = make_repo("buildlazyshell", {
 		["plugin/ls.lua"] = "vim.fn.writefile({ 'sourced' }, vim.fn.stdpath('data') .. '/lazy-shell-sourced')\n",
 	})
@@ -2899,10 +2901,10 @@ if not fast_only then
 		and lazy_shell_rtp == "no"
 		and shell_build_ran
 		and vim.fn.filereadable(root .. "/data/nvim/colon-ran") == 1
-		and vim.fn.filereadable(root .. "/data/nvim/colon-config") == 0
+		and vim.fn.filereadable(root .. "/data/nvim/colon-config") == 1
 	then
 		print(
-			"  ✓ build: string/:cmd/function/list forms run after install; shell items activate nothing, `:` items source plugin/ for the command"
+			"  ✓ build: string/:cmd/function/list forms run after install; shell items activate nothing, `:` items load the plugin (command exists, config ran)"
 		)
 		passed = passed + 1
 	else
@@ -2927,10 +2929,11 @@ if not fast_only then
 	vim.fn.delete(root, "rf")
 end
 
--- build on vim.pack.update(): PackChanged kind "update" must run the build too, and a `:` item must activate a lazy
--- plugin that setup registered but never loaded. vim.pack reports such a plugin as active (it was added this
--- session) even though laze's no-op load left its plugin/ unsourced, so gating activation on `data.active` skips it
--- and the command is missing. The shell build must still run without activation. Runs the update after startup,
+-- build on vim.pack.update(): PackChanged kind "update" must run the build too, and a `:` item must load the plugin
+-- through the load machinery: activate a lazy plugin that setup registered but never loaded (vim.pack reports it
+-- active although laze's no-op load left plugin/ unsourced), re-source plugin/, and re-run config — an update
+-- replaces the code, so the load replays (issue #93). The eager plugin pins the full lifecycle: install-load +
+-- startup-load + update-reload. The shell build must still run without activation. Runs the update after startup,
 -- like `:Laze update`. Skipped under `fast`.
 if not fast_only then
 	local root = vim.fn.tempname() .. "_lazeupdate"
@@ -2938,6 +2941,10 @@ if not fast_only then
 	local repo_path = vim.fn.getcwd()
 	local data_dir = root .. "/data/nvim"
 	local colon_marker = data_dir .. "/update-colon.log"
+	local colon_sourced = data_dir .. "/update-colon-sourced"
+	local colon_config = data_dir .. "/update-colon-config"
+	local eager_marker = data_dir .. "/update-eager.log"
+	local eager_config = data_dir .. "/update-eager-config"
 	local shell_sourced = data_dir .. "/update-shell-sourced"
 
 	local function make_repo(name, files)
@@ -2961,9 +2968,17 @@ if not fast_only then
 		return dir
 	end
 
+	-- plugin/ counts its sources: the `:`-build load must source plugin/ itself (the count only grows while a
+	-- session actually loads the plugin), so the update session proves the re-source.
 	local colon = make_repo("buildupdatecolon", {
-		["plugin/u.lua"] = ("vim.api.nvim_create_user_command('LazeUpdateColonCmd', function() vim.fn.writefile({ 'ran' }, %q, 'a') end, {})\n"):format(
+		["plugin/u.lua"] = ("vim.fn.writefile({ 'sourced' }, %q, 'a')\nvim.api.nvim_create_user_command('LazeUpdateColonCmd', function() vim.fn.writefile({ 'ran' }, %q, 'a') end, {})\n"):format(
+			colon_sourced,
 			colon_marker
+		),
+	})
+	local eager = make_repo("buildupdateeager", {
+		["plugin/ue.lua"] = ("vim.api.nvim_create_user_command('LazeUpdateEagerCmd', function() vim.fn.writefile({ 'ran' }, %q, 'a') end, {})\n"):format(
+			eager_marker
 		),
 	})
 	local shell = make_repo("buildupdateshell", {
@@ -2978,8 +2993,13 @@ if not fast_only then
 		'vim.opt.packpath:prepend(vim.fn.stdpath("data"))\n'
 			.. ("vim.opt.rtp:prepend(%q)\n"):format(repo_path)
 			.. "require('laze').setup({\n"
-			.. ("  { src = %q, name = 'buildupdatecolon', cmd = 'LazeUpdateColonTrigger', build = ':LazeUpdateColonCmd' },\n"):format(
-				colon
+			.. ("  { src = %q, name = 'buildupdatecolon', cmd = 'LazeUpdateColonTrigger', build = ':LazeUpdateColonCmd', config = function() vim.fn.writefile({ 'configured' }, %q, 'a') end },\n"):format(
+				colon,
+				colon_config
+			)
+			.. ("  { src = %q, name = 'buildupdateeager', build = ':LazeUpdateEagerCmd', config = function() vim.fn.writefile({ 'configured' }, %q, 'a') end },\n"):format(
+				eager,
+				eager_config
 			)
 			.. ("  { src = %q, name = 'buildupdateshell', cmd = 'LazeUpdateShellTrigger', build = 'touch update-shell-ran' },\n"):format(
 				shell
@@ -3009,9 +3029,13 @@ if not fast_only then
 		.system({ vim.v.progpath, "-u", init_file, "--headless", "+qa" }, { env = env, timeout = 30000 })
 		:wait()
 	local installed_colon = vim.fn.filereadable(colon_marker) == 1 and #vim.fn.readfile(colon_marker) or 0
+	local installed_config = vim.fn.filereadable(colon_config) == 1 and #vim.fn.readfile(colon_config) or 0
+	local installed_eager_runs = vim.fn.filereadable(eager_marker) == 1 and #vim.fn.readfile(eager_marker) or 0
+	local installed_eager_config = vim.fn.filereadable(eager_config) == 1 and #vim.fn.readfile(eager_config) or 0
+	local sourced_after_install = vim.fn.filereadable(colon_sourced) == 1 and #vim.fn.readfile(colon_sourced) or 0
 
 	-- Give vim.pack.update() a new revision in both repos; without a changed SHA it fires no PackChanged update.
-	for _, dir in ipairs({ colon, shell }) do
+	for _, dir in ipairs({ colon, shell, eager }) do
 		local file = dir .. "/update.txt"
 		local out = io.open(file, "w")
 		out:write("changed\n")
@@ -3032,6 +3056,10 @@ if not fast_only then
 		:wait()
 
 	local colon_lines = vim.fn.filereadable(colon_marker) == 1 and #vim.fn.readfile(colon_marker) or 0
+	local config_lines = vim.fn.filereadable(colon_config) == 1 and #vim.fn.readfile(colon_config) or 0
+	local eager_runs = vim.fn.filereadable(eager_marker) == 1 and #vim.fn.readfile(eager_marker) or 0
+	local eager_config_lines = vim.fn.filereadable(eager_config) == 1 and #vim.fn.readfile(eager_config) or 0
+	local sourced_lines = vim.fn.filereadable(colon_sourced) == 1 and #vim.fn.readfile(colon_sourced) or 0
 	local shell_ran = #vim.fn.glob(root .. "/data/nvim/site/pack/*/opt/buildupdateshell/update-shell-ran", false, true)
 		== 1
 	local rtp_before = vim.fn.filereadable(data_dir .. "/update-colon-rtp") == 1
@@ -3041,25 +3069,41 @@ if not fast_only then
 	if
 		install.code == 0
 		and installed_colon == 1
+		and installed_config == 1
+		and installed_eager_runs == 1
+		and installed_eager_config == 1
 		and update.code == 0
 		and colon_lines == 2
+		and config_lines == 2
+		and eager_runs == 2
+		and eager_config_lines == 3
+		and sourced_lines > sourced_after_install
 		and rtp_before == "false"
 		and shell_ran
 		and vim.fn.filereadable(shell_sourced) == 0
 		and not stderr:find("build failed", 1, true)
 	then
-		print("  ✓ build: vim.pack.update() runs the build and a `:` item activates an unloaded lazy plugin")
+		print(
+			"  ✓ build: vim.pack.update() runs the build; `:` items load unloaded plugins and reload loaded ones (re-source + config)"
+		)
 		passed = passed + 1
 	else
 		print(
-			("  ✗ build update: install:%d colon-install:%d update:%d colon-update:%d rtp-before:%s shell:%s sourced:%d stderr:%q"):format(
+			("  ✗ build update: install:%d colon-install:%d/%d eager-install:%d/%d update:%d colon:%d config:%d eager:%d eager-config:%d rtp-before:%s shell:%s sourced:%d→%d stderr:%q"):format(
 				install.code,
 				installed_colon,
+				installed_config,
+				installed_eager_runs,
+				installed_eager_config,
 				update.code,
 				colon_lines,
+				config_lines,
+				eager_runs,
+				eager_config_lines,
 				rtp_before,
 				tostring(shell_ran),
-				vim.fn.filereadable(shell_sourced),
+				sourced_after_install,
+				sourced_lines,
 				stderr
 			)
 		)
@@ -3354,9 +3398,10 @@ do
 		failed = failed + 1
 	end
 
+	-- Issue #93: a plan rebuild keeps the load state — an already-sourced plugin is not sourced or configured again.
 	local recompiled = laze.reload_all()
-	if eager_runs == 2 and recompiled and recompiled.registry["reload-eager"] then
-		print("  ✓ reload_all: eager plugin re-loaded with a fresh plan")
+	if eager_runs == 1 and recompiled and recompiled.registry["reload-eager"] then
+		print("  ✓ reload_all: keeps load state — the eager plugin is not configured again")
 		passed = passed + 1
 	else
 		print("  ✗ reload_all: eager config count after reload = " .. eager_runs)
@@ -3791,7 +3836,8 @@ do
 	vim.fn.delete(dir, "rf")
 end
 
--- lazy.nvim re-runs init when a plugin is reloaded.
+-- lazy.nvim re-runs init when a plugin is reloaded, and so does a plan rebuild: the init pass belongs to the plan,
+-- not to the load state. The load itself is kept (issue #93): config does not run again on `:Laze reload`.
 do
 	local inits, configs = 0, 0
 	laze.setup({
@@ -3807,8 +3853,8 @@ do
 		},
 	})
 	laze.reload_all()
-	if inits == 2 and configs == 2 then
-		print("  ✓ init: reload_all re-runs init and config for a fresh plan")
+	if inits == 2 and configs == 1 then
+		print("  ✓ init: reload_all re-runs init but keeps the plugin's load (config not re-run)")
 		passed = passed + 1
 	else
 		print(("  ✗ init: reload re-ran inits=%d configs=%d"):format(inits, configs))
@@ -5028,6 +5074,32 @@ do
 					tostring(laze.get_compiled() == compiled)
 				)
 			)
+			failed = failed + 1
+		end
+	end
+
+	do
+		-- Issue #93: the explicit retry entry the kept load state needs. `:Laze reload` rebuilds the plan and keeps
+		-- plugins loaded; `:Laze reload <name>` forces that one plugin's load (config runs again).
+		local runs = 0
+		laze.setup({
+			{
+				dir = vim.fn.tempname(),
+				name = "reload-forced",
+				config = function()
+					runs = runs + 1
+				end,
+			},
+		})
+		vim.cmd("Laze reload")
+		local after_plain = runs
+		vim.cmd("Laze reload reload-forced")
+		local after_named = runs
+		if after_plain == 1 and after_named == 2 then
+			print("  ✓ :Laze reload keeps load state; :Laze reload <name> forces that plugin's load")
+			passed = passed + 1
+		else
+			print(("  ✗ :Laze reload [name]: counts plain=%d named=%d (want 1,2)"):format(after_plain, after_named))
 			failed = failed + 1
 		end
 	end

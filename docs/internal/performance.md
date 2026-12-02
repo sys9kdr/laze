@@ -182,6 +182,13 @@ See plan.lua.
 
 ## Accepted by design (no action)
 
+### loader.lua: startup-parsed module + record indirection — measured, no regression (2026-11)
+
+Issue #93 moved load state to `laze.internal.loader`, required at parse time by plan.lua: +3,446 B / 6.5–8.0 µs of startup parse (`load()` oracle, median of 60, three runs), plus the same change's plan/init growth (+3.1 KB / +1.7 KB); trio + loader parses at 505–532 µs vs main's trio at 491–499 µs.
+Fresh-process A/B against a main worktree — `breakdown.lua` N=50 five interleaved runs per side, `tests/run.lua perf` thresholds three per side — overlaps in run spread on every phase (`build_plan` 38 vs 72 µs medians with 25–113 µs spreads; plan execution 0.73 vs 0.76 ms medians; the untouched `compile` threshold itself swings 1.14–2.17 ms, the calibration noise floor).
+The record indirection on the load path is one table lookup beside a closure-local table.
+Accepted: the price of owning load state instead of inferring it from `'runtimepath'`.
+
 ### plan.lua: cmd completion stubs install on the first CmdlineEnter
 
 Tab completion needs the user command to exist, and `CmdUndefined` never fires while completing (measured: `getcompletion("LazePremiseC", "cmdline")` with only a `CmdUndefined` autocmd registered returns nothing and fires no autocmd; the same command run by hand fires it and then exists).

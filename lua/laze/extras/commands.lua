@@ -14,7 +14,7 @@ local function complete_subcommand(arglead, cmdline, _)
 	end, SUBCOMMANDS)
 end
 
----@param api { update: fun(), clean: fun(bang?: boolean), health: fun(), reload: fun() }
+---@param api { update: fun(), clean: fun(bang?: boolean), health: fun(), reload: fun(name?: string) }
 function M.setup(api)
 	vim.api.nvim_create_user_command("Laze", function(cmd)
 		local sub = cmd.fargs[1]
@@ -32,7 +32,8 @@ function M.setup(api)
 		elseif sub == "health" then
 			api.health()
 		elseif sub == "reload" then
-			api.reload()
+			-- Optional plugin name: force that one plugin's load; without it, rebuild the plan.
+			api.reload(cmd.fargs[2])
 		else
 			vim.notify("laze: unknown subcommand (expected one of: update clean health reload)", vim.log.levels.WARN)
 		end

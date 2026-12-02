@@ -222,7 +222,12 @@ function M.health()
 	vim.notify(table.concat(lines, "\n"))
 end
 
-function M.reload()
+---@param name? string Plugin name: force that one plugin's load (re-source, config runs again). Without it,
+---rebuild the plan; already-sourced plugins stay sourced (load state is kept, issue #93).
+function M.reload(name)
+	if name ~= nil then
+		return require("laze").reload(name)
+	end
 	require("laze").reload_all()
 end
 
