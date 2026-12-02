@@ -377,6 +377,13 @@ local function build_plan(compiled, opts)
 			-- Add local dirs by exact path. Never `:packadd`: it resolves by basename across 'packpath', so a stale install
 			-- sharing the name wins and the user's dir is silently skipped (issue: module not found with no hint).
 			vim.opt.rtp:prepend(entry.dir)
+			-- The startup after/plugin round only visits 'runtimepath' entries that are themselves `*/after` dirs
+			-- (`DIP_AFTER`, runtime.c), which `:packadd!` adds as a sibling for pack dirs. A bare prepend does not, so
+			-- after/plugin would never be sourced at startup (measured: plugins from `dir` specs). Add the sibling while
+			-- the phase can still see it; a dir added after the phase started is sourced by the VimEnter finalizer.
+			if during_startup and not startup_plugin_phase_started and vim.fn.isdirectory(entry.dir .. "/after") == 1 then
+				vim.opt.rtp:prepend(entry.dir .. "/after")
+			end
 			rtp_index = nil -- rtp mutated: rebuild the fast-path index on next use
 			if not during_startup and not activate_only then
 				-- Nothing else sources these post-startup, so commands, maps and filetype detection would never exist.

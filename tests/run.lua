@@ -2641,6 +2641,25 @@ if not fast_only then
 		["plugin/lazy.lua"] = "vim.g.laze_lazy_plugin = true\n",
 		["after/plugin/lazy_after.lua"] = "vim.g.laze_lazy_after = true\n",
 	})
+	-- Local `dir` specs take the runtimepath prepend path instead of `:packadd!`. The startup after round only visits
+	-- rtp entries that are themselves `*/after` dirs (`DIP_AFTER` in runtime.c), so a bare prepend would leave
+	-- after/plugin unsourced while plugin/ is sourced — regression guard for that asymmetry.
+	local local_eager = root .. "/local-eager"
+	local local_lazy = root .. "/local-lazy"
+	for _, d in ipairs({ local_eager, local_lazy }) do
+		vim.fn.mkdir(d .. "/plugin", "p")
+		vim.fn.mkdir(d .. "/after/plugin", "p")
+		local fd1 = io.open(d .. "/plugin/local.lua", "w")
+		fd1:write("vim.g.laze_local_plugin = true\n")
+		fd1:close()
+		local fd2 = io.open(d .. "/after/plugin/local_after.lua", "w")
+		fd2:write("vim.g.laze_local_after = true\n")
+		fd2:close()
+	end
+	vim.fn.mkdir(local_lazy .. "/lua", "p")
+	local fd_mod = io.open(local_lazy .. "/lua/local_lazy_mod.lua", "w")
+	fd_mod:write("return {}\n")
+	fd_mod:close()
 	local startup_cmd = make_repo("startup-cmd", {
 		["plugin/startup_cmd.lua"] = [[
 vim.api.nvim_create_user_command("LazeStartupCmd", function(opts)
@@ -2661,7 +2680,10 @@ end, { nargs = "*", bang = true, range = true })
 			.. ('  { src = %q, name = "eager" },\n'):format(eager)
 			.. ('  { src = %q, name = "lazy", event = "InsertEnter" },\n'):format(lazy)
 			.. ('  { src = %q, name = "startup-cmd", cmd = "LazeStartupCmd" },\n'):format(startup_cmd)
+			.. ('  { dir = %q, name = "local-eager", lazy = false },\n'):format(local_eager)
+			.. ('  { dir = %q, name = "local-lazy", module = "local_lazy_mod" },\n'):format(local_lazy)
 			.. "})\n"
+			.. 'pcall(require, "local_lazy_mod")\n'
 			.. 'vim.cmd("1,1LazeStartupCmd hello")\n'
 			.. ('vim.api.nvim_create_autocmd("VimEnter", { once = true, callback = function() vim.fn.writefile({ tostring(vim.g.laze_startup_cmd or 0) .. ":" .. (vim.g.laze_startup_cmd_args or "") }, %q); vim.cmd("qa!") end })\n'):format(
 				root .. "/startup-cmd-result"
@@ -2705,6 +2727,10 @@ end, { nargs = "*", bang = true, range = true })
 		{ "eager/after/plugin/eager_after.lua", 1, "eager after/plugin sourced once (after phase)" },
 		{ "lazy/plugin/lazy.lua", 0, "lazy plugin never sourced" },
 		{ "lazy/after/plugin/lazy_after.lua", 0, "lazy after/plugin never sourced" },
+		{ "local-eager/plugin/local.lua", 1, "local dir eager plugin sourced once" },
+		{ "local-eager/after/plugin/local_after.lua", 1, "local dir eager after/plugin sourced once" },
+		{ "local-lazy/plugin/local.lua", 1, "local dir lazy plugin sourced once at startup" },
+		{ "local-lazy/after/plugin/local_after.lua", 1, "local dir lazy after/plugin sourced once at startup" },
 	}
 
 	local ok = true
