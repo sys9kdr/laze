@@ -21,7 +21,7 @@ Eager plugins keep the established activation model:
 
 | Context | Eager plugin activation |
 | --- | --- |
-| During startup | `:packadd!`; Neovim's startup phases source `plugin/` and `after/plugin/` exactly once. |
+| During startup | `:packadd!`; Neovim's startup phases source `plugin/` and `after/plugin/` exactly once. Local `dir` specs prepend `<dir>` and its `after` sibling, because the after round only visits `*/after` entries ([upstream constraints](#upstream-constraints-measured-2026-11)). |
 | After startup | `:packadd`; laze manually sources that plugin's `after/plugin/` files. |
 
 A plugin *requested lazily during startup* (`has_route` or `is_dep`) splits into two phases:
@@ -43,6 +43,38 @@ Load state is never inferred from `'runtimepath'` membership: rtp is writable by
 
 The `PackChanged` build path enters through the plan's registered `load_for_build(id, dir, force)` instead of sourcing beside the machinery: a `:` build performs the plugin's full load (activate by exact path — never `:packadd`, which resolves by basename and silently skips glob-magic dirs — source all three runtime dirs, run `config`), so the command exists *and* config runs. `force` (update, `:Laze reload <name>`) re-runs that load for an already-loaded plugin: re-source and re-run `config`, since the code changed. V1 scope: `load_for_build` sources the plugin's own three dirs; an `after`-dependency tree is not sourced dep-first on this path (trigger loads keep the full tree behavior).
 During `setup()`'s own `vim.pack.add` no plan exists yet, so `:`-build events queue on the loader and setup flushes them once the rebuilt plan has registered its api — before the plan runs, so "build before load" holds. A fresh startup then sources `plugin/` once more in Neovim's plugin phase: double-source confined to the startup-install window, same as lazy.nvim's build-time `Loader.load`.
+
+## Upstream constraints (measured 2026-11)
+
+The mechanisms this file relies on are settled upstream; laze designs around them instead of waiting for a fix:
+
+* `:packadd {name}` re-sources a package already on `'runtimepath'`
+  ([neovim/neovim#43025](https://github.com/neovim/neovim/issues/43025), closed as working as intended: `plugin/` files are expected to be cheap and idempotent).
+  laze therefore never infers load state from `'runtimepath'` or from a second `:packadd`; the [loader](loader.lua) records it.
+* `:packadd` resolves `{name}` through a glob across `'packpath'` and silently skips a directory containing glob magic
+  ([neovim/neovim#43026](https://github.com/neovim/neovim/issues/43026)).
+  `dir` specs and the pkg fallback prepend the exact resolved path.
+* The startup package-scan state is not exposed to Lua, and the `after/plugin` gap that `vim.pack.add()` hits during startup is
+  inherited from Vim ([vim/vim#15584](https://github.com/vim/vim/issues/15584)); the reports asking for the state were closed as
+  too broad or upstream-owned ([#43027](https://github.com/neovim/neovim/issues/43027), [#43032](https://github.com/neovim/neovim/issues/43032)).
+  laze never uses `vim.pack`'s `load` to source files: startup loads defer to the VimEnter finalizer and laze sources on its own
+  whenever the phase cannot ([command proxy](#command-proxy)).
+
+One detail from `load_plugins()` (`runtime.c`) that follows from the above: the two startup rounds are `plugin/**/*` with
+`DIP_NOAFTER`, then the same pattern with `DIP_AFTER`. `DIP_AFTER` visits only `'runtimepath'` entries that are themselves
+`*/after` directories; `:packadd!` adds that sibling, a bare `runtimepath` prepend does not. A `dir` spec that only prepended
+`<dir>` had its `plugin/` sourced by the first round and its `after/plugin/` never sourced at all (measured on v0.12.6, pinned
+by the spawned startup test). Startup activation therefore prepends `<dir>/after` too while the phase can still see it; a
+directory added after the phase started is sourced by the finalizer, as before.
+
+Two limits are honored rather than worked around:
+
+* With `'loadplugins'` off (`--noplugin`, or set before the startup phase), `load_plugins()` never runs, so nothing is sourced.
+  laze still runs the plan and `config`; lazy.nvim at 306a055 skips its load as well. An opt-out debugging flag, not a state
+  laze tries to compensate for.
+* `setup()` after the startup phase but before VimEnter (for example from a `-c` command) falls between the two: the
+  `'runtimepath'` entry is added, but the phases that would source it are over. Setup during `init.lua` is the supported
+  timing ([design.md](../design.md#activation-contract)).
 
 ## Command proxy
 
