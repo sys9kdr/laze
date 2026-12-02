@@ -2,7 +2,7 @@
 
 1. **Spec** — the lazy.nvim-style input.
 2. **Compile** — a pure transform into `pack` for `vim.pack` plus `registry`/`routes` for the plan; diagnostics come back as data, never notifications.
-3. **`vim.packing`** — `setup()` adds `pack`, then the plan wires triggers and `:packadd`s plugins.
+3. **Plan** — `setup()` adds `pack`, then the plan wires triggers and loads plugins (`:packadd!` or an exact-path `runtimepath` prepend during startup; `:packadd` plus manual `after/plugin` sourcing after it).
 
 Laze stays intentionally small: explicitness over magic, pure transforms over stateful managers, runtime simplicity over feature sprawl, and easy deletion over clever abstractions.
 
@@ -16,6 +16,7 @@ Laze stays intentionally small: explicitness over magic, pure transforms over st
 ## Activation contract
 
 `vim.pack` handles placement, not load timing: `:packadd!` only adds to `runtimepath`, and `:packadd` never sources `after/plugin/` (a startup-only phase), so laze must own both timing and source-once behavior.
+Upstream will not change that: the startup scan state stays unexposed and `:packadd` keeps re-sourcing a directory already on `runtimepath`, so laze never asks `vim.pack`'s `load` to source anything and sources `after/plugin/` itself whenever the startup phase cannot ([upstream constraints](internal/startup-lazy-activation.md#upstream-constraints-measured-2026-11)).
 
 Every plugin's `plugin/` and `after/plugin/` files are sourced **exactly once**: during startup eager plugins use only `:packadd!`, while after startup laze `:packadd`s and manually sources `after/plugin/`; startup-requested lazy plugins finalize once at `VimEnter` ([details](internal/startup-lazy-activation.md)).
 Whether a plugin has been activated/sourced/configured is recorded by laze's loader, never inferred from `runtimepath` membership — rtp is writable by anyone and `:packadd` re-sources a dir already in it ([details](internal/startup-lazy-activation.md#load-state-ownership-issue-93)).

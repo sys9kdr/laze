@@ -53,6 +53,7 @@ vim.pack errors if no tag matches the range; lazy.nvim falls back to the default
 `dir` takes priority over `[1]`, `dev`, and `url`.
 
 `dir` plugins are **local**: they are excluded from the `pack` array (vim.pack never installs or manages them) and the plan loads them at trigger/eager time by prepending the exact directory path to `'runtimepath'`.
+At startup the sibling `<dir>/after` entry is prepended too, because Neovim's after/plugin round only visits `*/after` entries ([details](internal/startup-lazy-activation.md#upstream-constraints-measured-2026-11)).
 This mirrors lazy.nvim's `dir` behavior — the directory must already exist on disk.
 
 ### `url`

@@ -77,7 +77,7 @@ laze.setup({ { "foo/bar", event = "VeryLazy" }, unpack(ui) })
 
 ### Background scheduler / lifecycle framework
 
-- What: no timers, no deferred-task queue, no plugin-state manager beyond the closure-local `loaded` table in `plan.lua`.
+- What: no timers, no deferred-task queue, no plugin-state manager beyond the load records in `internal/loader.lua`.
 - Why not: state ownership — scheduling policy belongs to your config.
 - Alternative: your own autocmd/timer calls `load` via a trigger, or hooks on `build_plan`:
 
@@ -146,6 +146,12 @@ Version/ref lowering is spec behavior, not a non-goal: [spec.md](spec.md#pin-dat
 - Alternative: none; `dir` plugins never run `build` (vim.pack does not manage local dirs — compile-time warning).
 
 ## Known limitation (upstream, not laze's to fix)
+
+### Load timing for `vim.pack.add` calls laze does not own
+
+- What: a `vim.pack.add()` issued by your own code (or by a plugin) during startup is not routed through laze's loader. Its `load` contract resolves against the startup package-scan state, which is not exposed to Lua and will not be (measured 2026-11: the same call sources both dirs, only `plugin/`, or nothing, depending on where in startup it runs; [reports closed upstream](internal/startup-lazy-activation.md#upstream-constraints-measured-2026-11)).
+- Why not fixed: laze can only guarantee source-once and `after/plugin` for the specs it owns; intercepting arbitrary `vim.pack.add` calls would mean owning `vim.pack`'s global state.
+- Alternative: put the plugin in your specs (laze loads it through the loader). If you must call `vim.pack.add` yourself, source its `after/plugin/` files explicitly — after startup is not enough, because `:packadd` never sources `after/`.
 
 ### Startup command proxy drops quoted args
 
