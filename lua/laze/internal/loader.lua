@@ -17,6 +17,7 @@
 ---@field activated? boolean -- the plugin dir is on 'runtimepath'
 ---@field sourced? boolean -- plugin/, ftdetect/ and after/plugin sourced (or Neovim's startup phase will source)
 ---@field hooks? boolean -- init/config ran; a config failure still counts as run (warn-only parity)
+---@field config_failed? boolean -- the last config run threw (warn-only, so hooks still count); cleared by a forced reload
 ---@field failed? boolean -- a require/load error terminated the load (terminal until a forced reload)
 ---@field pending? LazeLoadPending -- startup deferral: sourcing and hooks wait for the VimEnter finalizer
 

@@ -5129,6 +5129,132 @@ do
 			failed = failed + 1
 		end
 	end
+
+	do
+		-- Issue #98: health reports the load state the loader owns; reload names complete; a reload that cannot run warns.
+		local maintenance = require("laze.extras.maintenance")
+		local root = vim.fn.tempname()
+		vim.fn.mkdir(root, "p")
+		vim.fn.mkdir(root .. "/badload/lua", "p")
+		local fd_bad = io.open(root .. "/badload/lua/health_load_boom.lua", "w")
+		fd_bad:write("error('load boom')\n")
+		fd_bad:close()
+		laze.setup({
+			{ dir = root .. "/eager", name = "health-eager", config = function() end },
+			{
+				dir = root .. "/badcfg",
+				name = "health-badcfg",
+				config = function()
+					error("cfg boom")
+				end,
+			},
+			{ dir = root .. "/badload", name = "health-badload", lazy = false, module = "health_load_boom" },
+			{ dir = root .. "/lazy", name = "health-lazy", cmd = "HealthLazyCmd" },
+		})
+		local msgs = {}
+		local orig_notify = vim.notify
+		vim.notify = function(msg)
+			msgs[#msgs + 1] = tostring(msg)
+		end
+		maintenance.health()
+		vim.notify = orig_notify
+		local report = "\n" .. table.concat(msgs, "\n")
+		local function state_of(id)
+			return report:match("\n" .. vim.pesc(id) .. "%s+%S+%s+%S+%s+(%S+)")
+		end
+		local states = {
+			eager = state_of("health-eager"),
+			badcfg = state_of("health-badcfg"),
+			badload = state_of("health-badload"),
+			lazy = state_of("health-lazy"),
+		}
+		if
+			states.eager == "loaded"
+			and states.badcfg == "config!"
+			and states.badload == "FAILED"
+			and states.lazy == "lazy"
+		then
+			print("  ✓ health: reports loaded / config! / FAILED / lazy from the loader records")
+			passed = passed + 1
+		else
+			print(
+				("  ✗ health states: eager=%s badcfg=%s badload=%s lazy=%s"):format(
+					states.eager or "?",
+					states.badcfg or "?",
+					states.badload or "?",
+					states.lazy or "?"
+				)
+			)
+			failed = failed + 1
+		end
+
+		local ids = vim.fn.getcompletion("Laze reload health-", "cmdline")
+		local subs = vim.fn.getcompletion("Laze re", "cmdline")
+		if
+			vim.tbl_contains(ids, "health-eager")
+			and vim.tbl_contains(ids, "health-lazy")
+			and vim.tbl_contains(subs, "reload")
+		then
+			print("  ✓ completion: :Laze reload completes plugin ids; subcommands still complete")
+			passed = passed + 1
+		else
+			print(("  ✗ completion: ids=%s subs=%s"):format(vim.inspect(ids), vim.inspect(subs)))
+			failed = failed + 1
+		end
+
+		-- A plugin that cannot load must say why instead of returning false silently.
+		laze.setup({ { dir = root .. "/off", name = "reload-off", enabled = false, cmd = "HealthOffCmd" } })
+		local warns = {}
+		local diag = require("laze.internal.diag")
+		local orig_warn = diag.warn
+		diag.warn = function(msg)
+			warns[#warns + 1] = msg
+		end
+		local ok_disabled = laze.reload("reload-off")
+		diag.warn = orig_warn
+		if not ok_disabled and #warns == 1 and warns[1]:find("disabled", 1, true) then
+			print("  ✓ :Laze reload <name> warns when the plugin is disabled")
+			passed = passed + 1
+		else
+			print(("  ✗ :Laze reload <disabled>: ok=%s warns=%s"):format(tostring(ok_disabled), vim.inspect(warns)))
+			failed = failed + 1
+		end
+	end
+end
+
+-- health: a startup-deferred plugin reports `pending` before the VimEnter finalizer (issue #98). Spawned: the deferral
+-- only exists inside the real startup window. Skipped under `fast`.
+if not fast_only then
+	local root = vim.fn.tempname() .. "_lazehealth"
+	vim.fn.mkdir(root .. "/plug", "p")
+	local init_file = root .. "/init.lua"
+	local result = root .. "/result"
+	local fd = io.open(init_file, "w")
+	fd:write(([[
+vim.opt.rtp:prepend(%q)
+local laze = require("laze")
+laze.setup({ { dir = %q, name = "health-pending", event = "User HealthEarly" } })
+vim.api.nvim_exec_autocmds("User", { pattern = "HealthEarly" })
+local msgs = {}
+local orig_notify = vim.notify
+vim.notify = function(msg) msgs[#msgs + 1] = tostring(msg) end
+require("laze.extras.maintenance").health()
+vim.notify = orig_notify
+local state = table.concat(msgs, "\n"):match("health%%-pending%%s+%%S+%%s+%%S+%%s+(%%S+)")
+vim.fn.writefile({ tostring(state) }, %q)
+vim.api.nvim_create_autocmd("VimEnter", { once = true, callback = function() vim.cmd("qa!") end })
+]]):format(vim.fn.getcwd(), root .. "/plug", result))
+	fd:close()
+	vim.system({ vim.v.progpath, "-u", init_file, "--headless" }, { timeout = 30000 }):wait()
+	local got = vim.fn.filereadable(result) == 1 and vim.fn.readfile(result)[1] or "<missing>"
+	if got == "pending" then
+		print("  ✓ health: a startup-deferred plugin reports pending before VimEnter")
+		passed = passed + 1
+	else
+		print(("  ✗ health pending: got %s (expected pending)"):format(got))
+		failed = failed + 1
+	end
+	vim.fn.delete(root, "rf")
 end
 
 print(("\n%d passed, %d failed\n"):format(passed, failed))

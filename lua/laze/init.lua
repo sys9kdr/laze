@@ -301,7 +301,20 @@ function M.reload(name)
 		require("laze.internal.diag").warn(("reload: unknown plugin %s"):format(name))
 		return false
 	end
-	return require("laze.internal.loader").shared().api.load_for_build(name, nil, true)
+	local ok, why = require("laze.internal.loader").shared().api.load_for_build(name, nil, true)
+	if ok then
+		return true
+	end
+	local reason = ({
+		disabled = "the plugin is disabled",
+		cond = "its cond returned false",
+		failed = "the load failed (see :messages)",
+		["no-hooks"] = "the load did not complete",
+	})[why]
+	if reason then
+		require("laze.internal.diag").warn(("reload: %s: %s"):format(name, reason))
+	end
+	return false
 end
 
 return M
