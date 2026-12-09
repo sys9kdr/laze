@@ -30,18 +30,20 @@ One command with subcommands (lazy.nvim-style, tab-completed):
 | `:Laze update`     | `vim.pack.update()` for managed plugins                    |
 | `:Laze clean`      | list managed plugins missing from the last setup (dry-run) |
 | `:Laze clean!`     | delete them via `vim.pack.del` (inactive only)             |
-| `:Laze health`     | per-plugin setup/compile/install report                    |
+| `:Laze health`     | per-plugin install, route and load-state report            |
 | `:Laze reload`     | re-run the last `setup()` (dev loop); keeps load state     |
 | `:Laze reload <n>` | force plugin `n`'s load: re-source `plugin/`, run `config` |
 
-`:Laze reload` rebuilds the plan — specs recompile, triggers rewire — but keeps load state: plugins that already sourced are not sourced or configured again (issue #93). `:Laze reload <name>` is the explicit per-plugin retry: it re-sources that plugin's `plugin/` files and runs its `config` again, the way lazy.nvim's `:Lazy reload <name>` does.
+`:Laze reload <name>` completes plugin ids from the last setup. A plugin that cannot be reloaded (disabled, `cond` false, or a load that failed) warns instead of doing nothing silently.
+
+`:Laze reload` rebuilds the plan — specs recompile, triggers rewire — but keeps load state: plugins that already sourced are not sourced or configured again (issue #93). `:Laze reload <name>` is the explicit per-plugin retry: it re-sources that plugin's `plugin/` files and runs its `config` again, the way lazy.nvim's `:Lazy reload <name>` does. That is also the way to retry a `config!` plugin after fixing the error.
 `:Laze clean` without `!` never deletes — it prints the stale names so you can check them first.
 The desired set is exactly the specs from the last `setup()`; laze itself is never reported, so it does not need to appear in its own specs.
 `clean` unions `vim.pack.get()` with the lockfile (`'packlockfile'` on nightlies, `$XDG_CONFIG_HOME/nvim/nvim-pack-lock.json` on 0.12). A failed or declined lockfile-driven install can leave `vim.pack` hiding an entry for the rest of the session without rewriting the file ([neovim/neovim#42971](https://github.com/neovim/neovim/issues/42971)); those names are still reported, but they are never passed to `vim.pack.del` (it would throw) — simplify your specs, restart, and run `clean!` again to remove them.
 A missing or unparseable lockfile is ignored, so detection never turns it into an error.
 `clean` and `health` reuse the compiled table from the last `setup()` and never recompile, so compile-time diagnostics are not repeated.
 `clean!` skips plugins that are active in the current session (plain `vim.pack.del` refuses them) and warns which need a restart.
-`:Laze health` covers the spec side only (installed/MISSING, lazy/eager); install, lockfile and `active` state belong to `vim.pack` — use `:checkhealth vim.pack` for those.
+`:Laze health` covers the spec and load side: install state (`installed`/`MISSING`), route kind (`lazy`/`eager`), and the load state laze owns — `loaded`, `loading`, `pending` (waiting for the VimEnter finalizer), `config!` (sourced and configured, but `config` threw), `FAILED` (a `require`/load error), or `lazy`/`eager` for a plugin that has not loaded yet. Install, lockfile and `active` state beyond `MISSING` belong to `vim.pack` — use `:checkhealth vim.pack` for those.
 Unknown subcommands warn with the valid list instead of throwing.
 
 Prefer your own names?

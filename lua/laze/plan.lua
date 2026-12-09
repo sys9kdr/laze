@@ -251,21 +251,29 @@ local function build_plan(compiled, opts)
 		end
 		if pending and hook_opts and hook_opts.partial then
 			local plugin_modules = modules_array(entry)
-			local ok, err = pcall(function()
-				if plugin_modules then
+			-- A module that cannot be required is terminal, but a config error is warn-only parity (like the full path)
+			-- and must not block the finalizer from sourcing the plugin.
+			if plugin_modules then
+				local ok_req, err_req = pcall(function()
 					for _, mod in ipairs(plugin_modules) do
 						original_require(mod)
 					end
+				end)
+				if not ok_req then
+					mark_failed(err_req)
+					return
 				end
-				if entry.config then
-					entry.config(plugin, resolve_opts(entry, plugin))
-				end
-			end)
-			if not ok then
-				mark_failed(err)
-			else
-				pending.hooks_ran = true
 			end
+			if entry.config then
+				local ok_cfg, err_cfg = pcall(function()
+					entry.config(plugin, resolve_opts(entry, plugin))
+				end)
+				if not ok_cfg then
+					r.config_failed = true
+					require("laze.internal.diag").warn("config failed for " .. id .. ": " .. tostring(err_cfg))
+				end
+			end
+			pending.hooks_ran = true
 			return
 		end
 		local plugin_modules = modules_array(entry)
@@ -288,6 +296,8 @@ local function build_plan(compiled, opts)
 				entry.config(plugin, resolve_opts(entry, plugin))
 			end)
 			if not ok_cfg then
+				-- Warn-only parity: hooks still count as run, but health reports the failure instead of losing it.
+				r.config_failed = true
 				require("laze.internal.diag").warn("config failed for " .. id .. ": " .. tostring(err_cfg))
 			end
 		end
@@ -462,15 +472,26 @@ local function build_plan(compiled, opts)
 			return true, { start = start, dir = plugin_dir }
 		end
 
+		-- Neovim's own startup phases source plugin/, ftdetect/ and after/plugin/ for dirs that are on 'runtimepath'
+		-- when a round begins. A dir added after that round started never gets picked up: the finalizer below sources it.
+		-- The pack fallback below prepends an exact path without its after sibling, so the phase misses that one file set.
+		if during_startup and plugin_dir and not startup_plugin_phase_started and not packadd_failed then
+			r.sourced = true
+		end
+
 		-- Inside an eager plugin's startup load (issue #42): deferring this
 		-- dependency to VimEnter would configure the parent before it.
 		if during_startup and eager_depth == 0 and not entry.eager then
+			local source_later = force_source_later or startup_plugin_phase_started
+			if source_later then
+				r.sourced = nil -- the finalizer sources it and sets this
+			end
 			r.pending = {
 				entry = entry,
 				dir = plugin_dir,
 				start = start,
 				hooks_ran = false,
-				source_later = force_source_later or startup_plugin_phase_started,
+				source_later = source_later,
 			}
 			table.insert(loader.pending_order, id)
 			if not loader.finalizer_installed then
@@ -484,6 +505,7 @@ local function build_plan(compiled, opts)
 		-- startup phase (sourcing it twice would double-execute).
 		if not during_startup and plugin_dir then
 			source_after_plugin(plugin_dir)
+			r.sourced = true
 		end
 
 		run_hooks(id, entry, start, plugin_dir)
@@ -584,14 +606,21 @@ local function build_plan(compiled, opts)
 	---@param dir? string Exact plugin dir (PackChanged's data.path); falls back to the registry entry.
 	---@param force? boolean Re-run a load that already ran: re-source and re-run config (update / explicit reload).
 	---@return boolean ran
+	---@return string? why when `ran` is false: "unknown" | "disabled" | "cond" | "processed" | "failed" | "no-hooks"
 	local function load_for_build(id, dir, force)
 		local entry = registry[id]
-		if not (entry and enabled_ok[id] and cond_ok[id]) then
-			return false
+		if not entry then
+			return false, "unknown"
+		end
+		if not enabled_ok[id] then
+			return false, "disabled"
+		end
+		if not cond_ok[id] then
+			return false, "cond"
 		end
 		local r = loader.by_id[id]
 		if r and r.processed and not force then
-			return false
+			return false, "processed"
 		end
 		if not dir then
 			dir = entry.dir
@@ -606,6 +635,7 @@ local function build_plan(compiled, opts)
 		r = loader:record(id)
 		r.processed = true
 		r.failed = nil
+		r.config_failed = nil -- this path re-runs the hooks, so the last failure is superseded
 		-- A forced re-load supersedes the startup deferral: this path sources and runs the hooks right now.
 		r.pending = nil
 		if dir then
@@ -625,7 +655,10 @@ local function build_plan(compiled, opts)
 			r.sourced = true
 		end
 		run_hooks(id, entry, start, dir)
-		return r.hooks == true
+		if r.hooks then
+			return true
+		end
+		return false, (r.failed and "failed" or "no-hooks")
 	end
 
 	loader:register_api({ load_for_build = load_for_build })

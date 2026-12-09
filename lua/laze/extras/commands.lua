@@ -4,14 +4,41 @@ local M = {}
 
 local SUBCOMMANDS = { "update", "clean", "health", "reload" }
 
-local function complete_subcommand(arglead, cmdline, _)
-	local args = vim.split(cmdline, "%s+")
-	if #args > 2 then
-		return {}
-	end
+---@param candidates string[]
+---@param arglead string
+---@return string[]
+local function filter_prefix(candidates, arglead)
 	return vim.tbl_filter(function(s)
 		return s:sub(1, #arglead) == arglead
-	end, SUBCOMMANDS)
+	end, candidates)
+end
+
+---@param arglead string
+---@return string[]
+local function plugin_ids(arglead)
+	local compiled = require("laze").get_compiled()
+	local ids = {}
+	for id in pairs(compiled and compiled.registry or {}) do
+		if id:sub(1, #arglead) == arglead then
+			ids[#ids + 1] = id
+		end
+	end
+	table.sort(ids)
+	return ids
+end
+
+local function complete(arglead, cmdline, _)
+	local args = vim.split(cmdline, "%s+", { trimempty = true })
+	local trailing = cmdline:match("%s$") ~= nil
+	-- Still on the subcommand: "Laze <here>", "Laze <here>x", or "Laze ".
+	if #args < 2 or (not trailing and #args == 2) then
+		return filter_prefix(SUBCOMMANDS, arglead)
+	end
+	-- `:Laze reload <name>`: the explicit per-plugin retry.
+	if args[2] == "reload" then
+		return plugin_ids(arglead)
+	end
+	return {}
 end
 
 ---@param api { update: fun(), clean: fun(bang?: boolean), health: fun(), reload: fun(name?: string) }
@@ -40,7 +67,7 @@ function M.setup(api)
 	end, {
 		nargs = "+",
 		bang = true,
-		complete = complete_subcommand,
+		complete = complete,
 		desc = "laze: maintenance (update/clean/health/reload)",
 	})
 end
