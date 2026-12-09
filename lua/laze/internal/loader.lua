@@ -11,6 +11,7 @@
 ---@field start? number
 ---@field hooks_ran boolean
 ---@field source_later boolean
+---@field after_via_phase boolean -- the startup after/plugin round will source after/ (skip it in the finalizer)
 
 ---@class LazeLoadRecord
 ---@field processed? boolean -- a load ran or is running for this id (the former `loaded` truthiness gate)
