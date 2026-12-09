@@ -75,6 +75,7 @@ Patterns never enter traces; plain finds do.
 Fresh-process A/B over rotating paths (`jit_ab.lua WORKLOAD=probe`): 286 → 37 ns per call with the JIT on, 304 → 65 ns with it off (two plain finds, `/plugin/` and `\plugin\`).
 The absolute saving is event-count × ~250 ns, but the cost was paid on every startup regardless of plugin count.
 Probe semantics unchanged (both separators, same segments).
+2026-12: the probe no longer deletes itself after the first match. It tracks the first startup round's nesting (`plugin_round_depth`) and whether the after round has begun (issue #96), so it stays registered for the whole startup and gained a `SourcePost` twin. Each callback uses the same plain finds as the old probe (a plain `plugin/` path costs a second pair to rule out `after/plugin/`), so the measured ~37 ns/event is the same order of magnitude. The added cost is proportional to files sourced during startup and stays off every post-startup path.
 
 ### tests/benchmarks/compile_compare.lua: lazy.nvim profile UI inside the timed region — resolved (2026-10)
 

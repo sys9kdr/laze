@@ -5257,6 +5257,89 @@ vim.api.nvim_create_autocmd("VimEnter", { once = true, callback = function() vim
 	vim.fn.delete(root, "rf")
 end
 
+-- Issue #96: a lazy plugin activated while Neovim's startup plugin/ round is running. That round's file list is
+-- already expanded, so the VimEnter finalizer sources plugin/ itself. The after round runs afterwards: for a pack it
+-- sees the `after` sibling that `:packadd!` just added, so sourcing after/plugin/ there and again in the finalizer
+-- double-ran it (measured on v0.12.6). `dir` specs never doubled: mid-phase activation does not add the sibling.
+-- Spawned, because it depends on the real startup rounds. Skipped under `fast`.
+if not fast_only then
+	local root = vim.fn.tempname() .. "_lazedbl"
+	local repo_path = vim.fn.getcwd()
+	local env = {
+		XDG_DATA_HOME = root .. "/data",
+		XDG_CONFIG_HOME = root .. "/config",
+		XDG_STATE_HOME = root .. "/state",
+		XDG_CACHE_HOME = root .. "/cache",
+	}
+	local log = root .. "/log"
+	vim.fn.mkdir(root, "p")
+	local function write(path, content)
+		vim.fn.mkdir(vim.fn.fnamemodify(path, ":h"), "p")
+		local fd = io.open(path, "w")
+		fd:write(content)
+		fd:close()
+	end
+	local function marker(tag)
+		return ("local f=io.open(%q,'a'); f:write(%q); f:close()\n"):format(log, tag .. "\n")
+	end
+	local a = root .. "/a"
+	write(a .. "/plugin/a.lua", "vim.api.nvim_exec_autocmds('User', { pattern = 'TriggerB' })\n")
+	local pack = root .. "/pack"
+	write(pack .. "/plugin/p.lua", marker("PACK-PLUGIN"))
+	write(pack .. "/after/plugin/p.lua", marker("PACK-AFTER"))
+	vim.system({ "git", "init", "-q" }, { cwd = pack, timeout = 10000 }):wait()
+	vim.system({ "git", "add", "-A" }, { cwd = pack, timeout = 10000 }):wait()
+	vim
+		.system(
+			{ "git", "-c", "user.name=laze", "-c", "user.email=laze@local", "commit", "-qm", "init" },
+			{ cwd = pack, timeout = 10000 }
+		)
+		:wait()
+	local dir = root .. "/dir"
+	write(dir .. "/plugin/p.lua", marker("DIR-PLUGIN"))
+	write(dir .. "/after/plugin/p.lua", marker("DIR-AFTER"))
+	local init_file = root .. "/init.lua"
+	write(
+		init_file,
+		([[
+vim.opt.rtp:prepend(%q)
+vim.opt.packpath:prepend(vim.fn.stdpath("data"))
+local laze = require("laze")
+laze.setup({
+  { dir = %q, name = "a", lazy = false },
+  { src = %q, name = "packb", event = "User TriggerB" },
+  { dir = %q, name = "dirb", event = "User TriggerB" },
+})
+vim.api.nvim_create_autocmd("VimEnter", { once = true, callback = function()
+  vim.defer_fn(function() vim.cmd("qa!") end, 1200)
+end })
+]]):format(repo_path, a, pack, dir)
+	)
+	vim.system({ vim.v.progpath, "-u", init_file, "--headless" }, { env = env, timeout = 60000 }):wait()
+	local lines = vim.fn.filereadable(log) == 1 and vim.fn.readfile(log) or {}
+	local counts = {}
+	for _, line in ipairs(lines) do
+		counts[line] = (counts[line] or 0) + 1
+	end
+	local expected = { "PACK-PLUGIN", "PACK-AFTER", "DIR-PLUGIN", "DIR-AFTER" }
+	local ok = true
+	local details = {}
+	for _, tag in ipairs(expected) do
+		if (counts[tag] or 0) ~= 1 then
+			ok = false
+			table.insert(details, ("%s=%d"):format(tag, counts[tag] or 0))
+		end
+	end
+	if ok then
+		print("  ✓ startup mid-round load: plugin/ and after/plugin/ sourced once (pack and dir)")
+		passed = passed + 1
+	else
+		print(("  ✗ startup mid-round load: %s"):format(table.concat(details, ", ")))
+		failed = failed + 1
+	end
+	vim.fn.delete(root, "rf")
+end
+
 print(("\n%d passed, %d failed\n"):format(passed, failed))
 if failed > 0 then
 	os.exit(1)

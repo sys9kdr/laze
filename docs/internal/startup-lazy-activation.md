@@ -28,18 +28,20 @@ A plugin *requested lazily during startup* (`has_route` or `is_dep`) splits into
 
 1. **Prepare immediately** — resolve dependencies, add the package directory with `:packadd!` (or the local-directory runtimepath fallback), and mark the entry `pending_startup`.
    Do not run module requires or `config`; `init` already ran during setup.
-2. **Finalize once at VimEnter** — source the package's `plugin/**/*.{lua,vim}` and `ftdetect/*.vim`, source its `after/plugin/**/*.{lua,vim}`, then run explicit `module` requires and `config` with the ordinary post-startup error handling.
+2. **Finalize once at VimEnter** — source the package's `plugin/**/*.{lua,vim}` and `ftdetect/*.vim`, source its `after/plugin/**/*.{lua,vim}` unless the startup after round will do it, then run explicit `module` requires and `config` with the ordinary post-startup error handling.
    Mark the entry loaded (or failed).
 
 Exception: if a `module` trigger is `require()`d during startup, that plugin's declared module requires and `config` run immediately, before `require` returns.
 Its `init` already ran; the entry stays `pending_startup` until VimEnter, where it is only marked loaded.
 Plugins added before Neovim's own startup `plugin/` phase are sourced by that phase; the finalizer only sources plugins added after it began.
+For a plugin added *during* the first round, the finalizer sources `plugin/` and `ftdetect/` itself (that round's file list is already expanded), but it skips `after/plugin/` when the package had already put its `after` sibling on `'runtimepath'` (`:packadd!` does; a bare prepend does not): the after round starts later and re-reads `'runtimepath'`, so it sources that sibling itself.
+`pending.after_via_phase` records that decision; the plan observes the first round and the after round with `SourcePre`/`SourcePost` (`plugin_round_depth`, `startup_after_phase_started`).
 
 The queue and the per-plugin load records live in `internal/loader.lua`, not in the plan closure (issue #93): a plan rebuild (`:Laze reload`) keeps them, so an already-sourced plugin is not sourced or configured again. `setup()` wires the shared loader instance; direct `build_plan()` callers get a fresh one per plan. Source-once and containment with `pcall` + `vim.notify(..., WARN)` remain.
 
 ## Load state ownership (issue #93)
 
-Load state is never inferred from `'runtimepath'` membership: rtp is writable by any user autocmd, and `:packadd` re-sources a directory that is already in it. The loader keeps one record per plugin id — `processed` (a load ran or is running; the re-entry gate), `activated`, `sourced`, `hooks` (config ran; a config failure still counts, warn-only), `failed`, `pending` (the VimEnter deferral above).
+Load state is never inferred from `'runtimepath'` membership: rtp is writable by any user autocmd, and `:packadd` re-sources a directory that is already in it. The loader keeps one record per plugin id — `processed` (a load ran or is running; the re-entry gate), `activated`, `sourced`, `hooks` (config ran; a config failure still counts, warn-only), `config_failed` (the last config threw; cleared by a forced reload), `failed`, `pending` (the VimEnter deferral above).
 
 The `PackChanged` build path enters through the plan's registered `load_for_build(id, dir, force)` instead of sourcing beside the machinery: a `:` build performs the plugin's full load (activate by exact path — never `:packadd`, which resolves by basename and silently skips glob-magic dirs — source all three runtime dirs, run `config`), so the command exists *and* config runs. `force` (update, `:Laze reload <name>`) re-runs that load for an already-loaded plugin: re-source and re-run `config`, since the code changed. V1 scope: `load_for_build` sources the plugin's own three dirs; an `after`-dependency tree is not sourced dep-first on this path (trigger loads keep the full tree behavior).
 During `setup()`'s own `vim.pack.add` no plan exists yet, so `:`-build events queue on the loader and setup flushes them once the rebuilt plan has registered its api — before the plan runs, so "build before load" holds. A fresh startup then sources `plugin/` once more in Neovim's plugin phase: double-source confined to the startup-install window, same as lazy.nvim's build-time `Loader.load`.
@@ -65,7 +67,13 @@ One detail from `load_plugins()` (`runtime.c`) that follows from the above: the 
 `*/after` directories; `:packadd!` adds that sibling, a bare `runtimepath` prepend does not. A `dir` spec that only prepended
 `<dir>` had its `plugin/` sourced by the first round and its `after/plugin/` never sourced at all (measured on v0.12.6, pinned
 by the spawned startup test). Startup activation therefore prepends `<dir>/after` too while the phase can still see it; a
-directory added after the phase started is sourced by the finalizer, as before.
+directory added after the phase started is sourced by the finalizer, except for `after/plugin/` when the mid-round activation
+already put its sibling on `'runtimepath'` (`:packadd!`; the after round will source it).
+
+Measured on v0.12.6: a pack loaded from another plugin's `plugin/` file during the first round had its `after/plugin/` sourced
+twice — once by the after round, once by the finalizer — before `pending.after_via_phase` existed; a `dir` plugin loaded in
+the same window sourced once, because mid-phase activation does not add the after sibling. The spawned mid-round test pins
+`plugin/` and `after/plugin/` at exactly one source for both shapes.
 
 Two limits are honored rather than worked around:
 

@@ -140,19 +140,40 @@ local function build_plan(compiled, opts)
 	local eager_depth = 0
 
 	-- Neovim sources every 'runtimepath' plugin/ dir when its startup phase begins. Packs activated before that are
-	-- sourced by Neovim; later ones by the VimEnter finalizer.
+	-- sourced by Neovim; later ones by the VimEnter finalizer. The two rounds are `plugin/` then `after/plugin/`, so
+	-- track both plus whether a source is *currently* running: a load requested from inside the first round knows the
+	-- after round has not started yet (issue #96).
 	local startup_plugin_phase_started = false
+	local startup_after_phase_started = false
+	local plugin_round_depth = 0
 	if vim.v.vim_did_enter == 0 then
 		local group = vim.api.nvim_create_augroup("laze_startup_phase", { clear = true })
+		-- Plain finds keep this out of trace aborts: 286 -> 37 ns per
+		-- event (tests/benchmarks/jit_ab.lua WORKLOAD=probe).
+		local function is_after(m)
+			return m:find("/after/plugin/", 1, true) or m:find("\\after\\plugin\\", 1, true)
+		end
+		local function is_plugin(m)
+			return m:find("/plugin/", 1, true) or m:find("\\plugin\\", 1, true)
+		end
 		vim.api.nvim_create_autocmd("SourcePre", {
 			group = group,
 			callback = function(ev)
-				-- Plain finds keep this out of trace aborts: 286 -> 37 ns per
-				-- event (tests/benchmarks/jit_ab.lua WORKLOAD=probe).
 				local m = ev.match
-				if m:find("/plugin/", 1, true) or m:find("\\plugin\\", 1, true) then
+				if is_after(m) then
+					startup_after_phase_started = true
+				elseif is_plugin(m) then
+					plugin_round_depth = plugin_round_depth + 1
 					startup_plugin_phase_started = true
-					return true -- delete this autocmd
+				end
+			end,
+		})
+		vim.api.nvim_create_autocmd("SourcePost", {
+			group = group,
+			callback = function(ev)
+				local m = ev.match
+				if is_plugin(m) and not is_after(m) then
+					plugin_round_depth = plugin_round_depth - 1
 				end
 			end,
 		})
@@ -333,7 +354,11 @@ local function build_plan(compiled, opts)
 				if pending.dir and pending.source_later then
 					source_glob(pending.dir, "/plugin/**/*.{lua,vim}")
 					source_glob(pending.dir, "/ftdetect/*.{lua,vim}")
-					source_after_plugin(pending.dir)
+					-- The first round cannot see a dir added while it runs, but the after round starts afterwards and
+					-- does: a pack added mid-round had its after sibling on 'runtimepath' before that round began.
+					if not pending.after_via_phase then
+						source_after_plugin(pending.dir)
+					end
 					r.sourced = true
 				end
 				run_hooks(id, pending.entry, pending.start, pending.dir)
@@ -486,12 +511,26 @@ local function build_plan(compiled, opts)
 			if source_later then
 				r.sourced = nil -- the finalizer sources it and sets this
 			end
+			-- Inside the first round the file list is already expanded, but the after round starts later and re-reads
+			-- 'runtimepath'. If the package's after sibling is already there (`:packadd!` adds it), that round sources
+			-- after/plugin/; sourcing it in the finalizer too would execute it twice (issue #96, measured on v0.12.6).
+			local after_via_phase = false
+			if source_later and plugin_dir and plugin_round_depth > 0 and not startup_after_phase_started then
+				local after_dir = plugin_dir .. "/after"
+				for _, p in ipairs(vim.opt.rtp:get()) do
+					if p == after_dir then
+						after_via_phase = true
+						break
+					end
+				end
+			end
 			r.pending = {
 				entry = entry,
 				dir = plugin_dir,
 				start = start,
 				hooks_ran = false,
 				source_later = source_later,
+				after_via_phase = after_via_phase,
 			}
 			table.insert(loader.pending_order, id)
 			if not loader.finalizer_installed then
