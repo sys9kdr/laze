@@ -106,9 +106,9 @@ local function replay_state(state)
 	for _, s in ipairs(state) do
 		if s.event == "FileType" then
 			M.refire("FileType", { buffer = s.buf, data = s.data })
-		elseif s.event == "User" then
-			M.refire("User", { pattern = s.match, data = s.data })
 		else
+			-- User goes through replay_groups too: refiring it globally would run pre-existing handlers twice and
+			-- ignore the snapshot taken before the load (#99).
 			replay_groups(s.event, s, s.exclude)
 		end
 	end

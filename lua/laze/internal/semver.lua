@@ -160,6 +160,8 @@ local function with_lower_prerelease(spec, range)
 	if hyphen then
 		lower = spec:sub(1, hyphen - 1)
 	end
+	-- lazy.nvim lowercases the whole bound (`spec:lower()` in lazy/manage/semver.lua), so its prerelease tag is
+	-- case-insensitive: `1.2.3-RC.1` accepts `1.2.3-rc.1` and rejects the uppercase spelling. Keep parity.
 	local version = lower:lower():match("^[%^=<>~]*(.*)$") or ""
 	version = version:gsub("%.[%*x]", "")
 	local ok, parsed = pcall(vim.version.parse, version)

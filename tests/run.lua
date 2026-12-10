@@ -274,6 +274,20 @@ do
 			failed = failed + 1
 		end
 	end
+
+	-- lazy/manage/semver.lua lowercases the whole bound (`spec:lower()`), so the prerelease tag is case-insensitive:
+	-- range("1.2.3-RC.1"):matches("1.2.3-rc.1") is true, the uppercase spelling is false (measured at 306a055).
+	local rc = compile_one({ "user/pre-rc", name = "pre-rc", version = "1.2.3-RC.1" }, "uppercase prerelease bound")
+	if rc then
+		local v = rc.version
+		if type(v) == "table" and v:has("1.2.3-rc.1") and not v:has("1.2.3-RC.1") and not v:has("1.2.3") then
+			print("  ✓ version: prerelease bounds keep lazy.nvim's lowercasing")
+			passed = passed + 1
+		else
+			print(("  ✗ uppercase prerelease bound: got %s (%s)"):format(tostring(v), type(v)))
+			failed = failed + 1
+		end
+	end
 end
 
 print("\n=== plan tests ===\n")
@@ -662,6 +676,63 @@ do
 	vim.api.nvim_feedkeys("", "x", false) -- drain replayed keys
 end
 
+-- #103: a disabled plugin must not leave cmd/event/ft/module routes either. Keys already filtered above; without the
+-- filter, the command name completes and errors with "not defined by the plugin(s) it loads", and a disabled module
+-- stays preloaded.
+do
+	local configured = 0
+	local disabled_dir = vim.fn.tempname()
+	local compiled = laze.compile({
+		{ dir = disabled_dir, name = "disabled-cmd", enabled = false, cmd = "LazeDisabledCmd" },
+		{ dir = disabled_dir, name = "disabled-event", cond = false, event = "User LazeDisabledEvt" },
+		{ dir = disabled_dir, name = "disabled-ft", enabled = false, ft = "laze_disabled_ft" },
+		{
+			dir = disabled_dir,
+			name = "disabled-mod",
+			cond = false,
+			module = "laze_disabled_mod",
+			config = function()
+				configured = configured + 1
+			end,
+		},
+	})
+	laze.build_plan(compiled)()
+	-- The cmd stub is installed on the first CmdlineEnter.
+	vim.api.nvim_exec_autocmds("CmdlineEnter", {})
+	local filetype_routes = vim.api.nvim_get_autocmds({ group = "laze_routes", event = "FileType" })
+	local cmd_events = vim.api.nvim_get_autocmds({ group = "laze_routes", event = "CmdUndefined" })
+	local user_routes = 0
+	for _, au in ipairs(vim.api.nvim_get_autocmds({ group = "laze_routes", event = "User" })) do
+		if au.pattern == "LazeDisabledEvt" then
+			user_routes = user_routes + 1
+		end
+	end
+	local stub = vim.api.nvim_get_commands({})["LazeDisabledCmd"]
+	if
+		stub == nil
+		and #filetype_routes == 0
+		and #cmd_events == 0
+		and user_routes == 0
+		and package.preload["laze_disabled_mod"] == nil
+		and configured == 0
+	then
+		print("  ✓ routes: disabled plugins register no cmd/event/ft/module routes")
+		passed = passed + 1
+	else
+		print(
+			("  ✗ routes: disabled leak — stub=%s ft=%d cmd=%d user=%d preload=%s configured=%d"):format(
+				tostring(stub),
+				#filetype_routes,
+				#cmd_events,
+				user_routes,
+				tostring(package.preload["laze_disabled_mod"]),
+				configured
+			)
+		)
+		failed = failed + 1
+	end
+end
+
 -- Keys rhs semantics follow lazy.nvim parity.
 do
 	local ran = {}
@@ -877,6 +948,46 @@ do
 	end
 	pcall(vim.api.nvim_buf_delete, match, { force = true })
 	pcall(vim.api.nvim_buf_delete, other, { force = true })
+end
+
+-- #100: a ft takeover map exists only to load the plugin. Once every plugin behind it is loaded, opening another
+-- buffer of that ft must not overwrite the plugin's own ftplugin mapping.
+do
+	local dir = vim.fn.tempname() .. "_lazekeysftloaded"
+	vim.fn.mkdir(dir .. "/ftplugin", "p")
+	local fd = io.open(dir .. "/ftplugin/laze_keyft_loaded.lua", "w")
+	fd:write("vim.keymap.set('n', '<F18>', function() end, { buffer = true, desc = 'plugin ft map' })\n")
+	fd:close()
+	local compiled = laze.compile({
+		{
+			dir = dir,
+			name = "keys-ft-loaded",
+			cmd = "LazeFtLoadedCmd",
+			keys = { { "<F18>", ft = "laze_keyft_loaded" } },
+		},
+	})
+	laze.build_plan(compiled)()
+	pcall(vim.cmd, "LazeFtLoadedCmd") -- command route loads the plugin
+
+	local buf = vim.api.nvim_create_buf(true, false)
+	-- Simulate the plugin's ftplugin: it maps before the laze route sees the FileType event.
+	vim.keymap.set("n", "<F18>", function() end, { buffer = buf, desc = "plugin ft map" })
+	vim.bo[buf].filetype = "laze_keyft_loaded"
+	local map
+	for _, km in ipairs(vim.api.nvim_buf_get_keymap(buf, "n")) do
+		if km.lhs == "<F18>" then
+			map = km
+		end
+	end
+	if map and map.desc == "plugin ft map" then
+		print("  ✓ keys: loaded ft takeover map does not overwrite the plugin's mapping")
+		passed = passed + 1
+	else
+		print(("  ✗ keys: ft takeover overwrote the loaded plugin map (desc=%s)"):format(tostring(map and map.desc)))
+		failed = failed + 1
+	end
+	pcall(vim.api.nvim_buf_delete, buf, { force = true })
+	vim.fn.delete(dir, "rf")
 end
 
 do
@@ -1576,6 +1687,21 @@ end
 
 do
 	local user_fired = 0
+	local pre_grouped, pre_ungrouped = 0, 0
+	local pre_grp = vim.api.nvim_create_augroup("laze_test_user_pre", { clear = true })
+	vim.api.nvim_create_autocmd("User", {
+		group = pre_grp,
+		pattern = "LazeReplayUserTest",
+		callback = function()
+			pre_grouped = pre_grouped + 1
+		end,
+	})
+	vim.api.nvim_create_autocmd("User", {
+		pattern = "LazeReplayUserTest",
+		callback = function()
+			pre_ungrouped = pre_ungrouped + 1
+		end,
+	})
 	local compiled = laze.compile({
 		{
 			dir = vim.fn.tempname(),
@@ -1596,13 +1722,23 @@ do
 	laze.build_plan(compiled)()
 
 	vim.api.nvim_exec_autocmds("User", { pattern = "LazeReplayUserTest" })
-	if user_fired == 1 then
-		print("  ✓ event route: User event replay preserves pattern and fires newly registered handler")
+	-- #99: like every other event, the replay must only reach groups created by the load. A global User refire ran the
+	-- pre-existing grouped and ungrouped handlers a second time.
+	if user_fired == 1 and pre_grouped == 1 and pre_ungrouped == 1 then
+		print("  ✓ event route: User replay preserves pattern and skips pre-existing handlers")
 		passed = passed + 1
 	else
-		print(("  ✗ event route: User event replay — handler saw %d fires (expected 1)"):format(user_fired))
+		print(
+			("  ✗ event route: User replay — new:%d pre-g:%d pre-u:%d (want 1/1/1)"):format(
+				user_fired,
+				pre_grouped,
+				pre_ungrouped
+			)
+		)
 		failed = failed + 1
 	end
+	vim.api.nvim_del_augroup_by_name("laze_test_user_pre")
+	vim.api.nvim_del_augroup_by_name("laze_test_user_grp")
 end
 
 -- #38: the replay must not re-run handlers that already existed when the trigger fired (user config, other plugins).
@@ -2143,6 +2279,53 @@ if not fast_only then
 	vim.fn.delete(root, "rf")
 end
 
+-- #105: the current-ft pass runs before the eager loop. A dependency shared by the ft plugin and an eager plugin has
+-- already been queued for the VimEnter finalizer; the eager load must configure it first. Skipped under `fast`.
+if not fast_only then
+	local root = vim.fn.tempname() .. "_lazeshareddep"
+	local function write(path, content)
+		vim.fn.mkdir(vim.fn.fnamemodify(path, ":h"), "p")
+		local fd = io.open(path, "w")
+		fd:write(content)
+		fd:close()
+	end
+	for _, name in ipairs({ "b", "e", "f" }) do
+		vim.fn.mkdir(root .. "/" .. name, "p")
+	end
+	local result = root .. "/result"
+	local init_file = root .. "/init.lua"
+	write(
+		init_file,
+		("vim.opt.rtp:prepend(%q)\n"):format(vim.fn.getcwd())
+			.. "vim.bo.filetype = 'laze_shared_ft'\n"
+			.. "local log = {}\n"
+			.. "local laze = require('laze')\n"
+			.. "laze.build_plan(laze.compile({\n"
+			.. ("  { dir = %q, name = 'sft-f', ft = 'laze_shared_ft', dependencies = { 'sft-b' }, config = function() table.insert(log, 'f') end },\n"):format(
+				root .. "/f"
+			)
+			.. ("  { dir = %q, name = 'sft-b', config = function() table.insert(log, 'b') end },\n"):format(root .. "/b")
+			.. ("  { dir = %q, name = 'sft-e', dependencies = { 'sft-b' }, config = function() table.insert(log, 'e') end },\n"):format(
+				root .. "/e"
+			)
+			.. "}))()\n"
+			.. 'vim.api.nvim_create_autocmd("VimEnter", { once = true, callback = function()\n'
+			.. ("  vim.fn.writefile({ table.concat(log, ',') }, %q)\n"):format(result)
+			.. '  vim.cmd("qa!")\n'
+			.. "end })\n"
+	)
+	vim.system({ vim.v.progpath, "-u", init_file, "--headless" }, { timeout = 30000 }):wait()
+	local got = vim.fn.filereadable(result) == 1 and vim.fn.readfile(result)[1] or "<missing>"
+	if got == "b,e,f" then
+		print("  ✓ startup shared dep: eager load configures the ft pass's pending dependency first")
+		passed = passed + 1
+	else
+		print(("  ✗ startup shared dep: got %s (expected b,e,f)"):format(got))
+		failed = failed + 1
+	end
+	vim.fn.delete(root, "rf")
+end
+
 do
 	local dir = vim.fn.tempname() .. "_afterdir"
 	vim.fn.mkdir(dir .. "/after/plugin", "p")
@@ -2170,6 +2353,38 @@ do
 		end
 	end
 	_G.laze_after_sourced = nil
+	vim.fn.delete(dir, "rf")
+end
+
+-- #102: plugin file discovery must not obey 'wildignore'. With `*.lua` ignored, the old `nosuf = false` glob silently
+-- sourced nothing and the plugin "loaded" empty.
+do
+	local dir = vim.fn.tempname() .. "_lazewildignore"
+	vim.fn.mkdir(dir .. "/plugin", "p")
+	vim.fn.mkdir(dir .. "/after/plugin", "p")
+	local fd = io.open(dir .. "/plugin/wild.lua", "w")
+	fd:write("_G.laze_wildignore_plugin = true\n")
+	fd:close()
+	fd = io.open(dir .. "/after/plugin/wild_after.lua", "w")
+	fd:write("_G.laze_wildignore_after = true\n")
+	fd:close()
+	local compiled = laze.compile({ { dir = dir, name = "wildignore", event = "User LazeWildignoreEvt" } })
+	laze.build_plan(compiled)()
+	local old_wildignore = vim.o.wildignore
+	vim.o.wildignore = "*.lua"
+	vim.api.nvim_exec_autocmds("User", { pattern = "LazeWildignoreEvt" })
+	vim.o.wildignore = old_wildignore
+	local got_plugin = _G.laze_wildignore_plugin
+	local got_after = _G.laze_wildignore_after
+	_G.laze_wildignore_plugin = nil
+	_G.laze_wildignore_after = nil
+	if got_plugin == true and got_after == true then
+		print("  ✓ glob: plugin/ and after/plugin/ are sourced despite 'wildignore'")
+		passed = passed + 1
+	else
+		print(("  ✗ glob: wildignore hid files — plugin=%s after=%s"):format(tostring(got_plugin), tostring(got_after)))
+		failed = failed + 1
+	end
 	vim.fn.delete(dir, "rf")
 end
 
@@ -2886,7 +3101,7 @@ if not fast_only then
 			.. ('  { src = %q, name = "buildlazyshell", cmd = "LazeShellTriggerCmd", build = "touch lazy-shell-ran" },\n'):format(
 				lazyshell
 			)
-			.. ("  { src = %q, name = \"buildlazycolon\", cmd = \"LazeColonTriggerCmd\", build = \":LazeBuildColonCmd\", config = function() vim.fn.writefile({ 'configured' }, vim.fn.stdpath('data') .. '/colon-config') end },\n"):format(
+			.. ("  { src = %q, name = \"buildlazycolon\", cmd = \"LazeColonTriggerCmd\", build = \":LazeBuildColonCmd\", init = function() vim.fn.writefile({ 'inited' }, vim.fn.stdpath('data') .. '/colon-init') end, config = function() vim.fn.writefile({ 'configured' }, vim.fn.stdpath('data') .. '/colon-config'); vim.fn.writefile({ tostring(vim.fn.filereadable(vim.fn.stdpath('data') .. '/colon-init')) }, vim.fn.stdpath('data') .. '/colon-init-at-config') end },\n"):format(
 				lazycolon
 			)
 			.. "})\n"
@@ -2916,6 +3131,9 @@ if not fast_only then
 			false,
 			true
 		) == 1
+	local colon_init_at_config = vim.fn.filereadable(root .. "/data/nvim/colon-init-at-config") == 1
+			and vim.fn.readfile(root .. "/data/nvim/colon-init-at-config")[1]
+		or "<missing>"
 	if
 		#vim.fn.glob(root .. "/data/nvim/site/pack/*/opt/laze-build-test.nvim/build-ran", false, true) == 1
 		and #vim.fn.glob(root .. "/data/nvim/cmd-ran", false, true) == 1
@@ -2928,6 +3146,7 @@ if not fast_only then
 		and shell_build_ran
 		and vim.fn.filereadable(root .. "/data/nvim/colon-ran") == 1
 		and vim.fn.filereadable(root .. "/data/nvim/colon-config") == 1
+		and colon_init_at_config == "1"
 	then
 		print(
 			"  ✓ build: string/:cmd/function/list forms run after install; shell items activate nothing, `:` items load the plugin (command exists, config ran)"
@@ -2935,7 +3154,7 @@ if not fast_only then
 		passed = passed + 1
 	else
 		print(
-			("  ✗ build: markers — string:%d :cmd:%d fn:%d list:%d listfn:%d slow-at-config:%s lazy-sourced:%d lazy-rtp:%s lazy-shell-build:%d colon-ran:%d colon-config:%d"):format(
+			("  ✗ build: markers — string:%d :cmd:%d fn:%d list:%d listfn:%d slow-at-config:%s lazy-sourced:%d lazy-rtp:%s lazy-shell-build:%d colon-ran:%d colon-config:%d colon-init-at-config:%s"):format(
 				#vim.fn.glob(root .. "/data/nvim/site/pack/*/opt/laze-build-test.nvim/build-ran", false, true),
 				#vim.fn.glob(root .. "/data/nvim/cmd-ran", false, true),
 				#vim.fn.glob(root .. "/data/nvim/fn-ran", false, true),
@@ -2946,7 +3165,8 @@ if not fast_only then
 				lazy_shell_rtp,
 				shell_build_ran and 1 or 0,
 				vim.fn.filereadable(root .. "/data/nvim/colon-ran"),
-				vim.fn.filereadable(root .. "/data/nvim/colon-config")
+				vim.fn.filereadable(root .. "/data/nvim/colon-config"),
+				colon_init_at_config
 			)
 		)
 		failed = failed + 1
@@ -3983,6 +4203,24 @@ do
 				vim.inspect(calls)
 			)
 		)
+		failed = failed + 1
+	end
+end
+
+-- #104: a rebuild without build hooks must clear the previous setup's PackChanged handler.
+do
+	local real_add = vim.pack.add
+	vim.pack.add = function() end
+	laze.setup({ { "example/laze-build-augroup.nvim", name = "build-augroup", build = "true" } })
+	local before = #vim.api.nvim_get_autocmds({ group = "laze_build" })
+	laze.setup({ { dir = vim.fn.tempname(), name = "build-augroup-plain" } })
+	local after = #vim.api.nvim_get_autocmds({ group = "laze_build" })
+	vim.pack.add = real_add
+	if before == 1 and after == 0 then
+		print("  ✓ setup: a rebuild without build hooks clears laze_build")
+		passed = passed + 1
+	else
+		print(("  ✗ setup: stale laze_build — before=%d after=%d"):format(before, after))
 		failed = failed + 1
 	end
 end
@@ -5190,15 +5428,20 @@ do
 
 		local ids = vim.fn.getcompletion("Laze reload health-", "cmdline")
 		local subs = vim.fn.getcompletion("Laze re", "cmdline")
+		-- #108 regression: leading whitespace before the command name must not shift the subcommand slot.
+		local spaced = vim.fn.getcompletion("  Laze re", "cmdline")
 		if
 			vim.tbl_contains(ids, "health-eager")
 			and vim.tbl_contains(ids, "health-lazy")
 			and vim.tbl_contains(subs, "reload")
+			and vim.tbl_contains(spaced, "reload")
 		then
 			print("  ✓ completion: :Laze reload completes plugin ids; subcommands still complete")
 			passed = passed + 1
 		else
-			print(("  ✗ completion: ids=%s subs=%s"):format(vim.inspect(ids), vim.inspect(subs)))
+			print(
+				("  ✗ completion: ids=%s subs=%s spaced=%s"):format(vim.inspect(ids), vim.inspect(subs), vim.inspect(spaced))
+			)
 			failed = failed + 1
 		end
 
@@ -5217,6 +5460,41 @@ do
 			passed = passed + 1
 		else
 			print(("  ✗ :Laze reload <disabled>: ok=%s warns=%s"):format(tostring(ok_disabled), vim.inspect(warns)))
+			failed = failed + 1
+		end
+
+		-- #107: the lazy/eager column follows entry.eager (compile's verdict), not the presence of a route.
+		laze.setup({
+			{ dir = root .. "/flag", name = "health-flag-lazy", lazy = true },
+			{ dir = root .. "/flag", name = "health-flag-eager", event = "User HealthFlagEvt", lazy = false },
+			{ dir = root .. "/flag", name = "health-flag-parent", dependencies = { "health-flag-dep" } },
+			{ dir = root .. "/flag", name = "health-flag-dep" },
+		})
+		msgs = {}
+		vim.notify = function(msg)
+			msgs[#msgs + 1] = tostring(msg)
+		end
+		maintenance.health()
+		vim.notify = orig_notify
+		local flag_report = "\n" .. table.concat(msgs, "\n")
+		local function flag_of(id)
+			return flag_report:match("\n" .. vim.pesc(id) .. "%s+%S+%s+(%S+)")
+		end
+		if
+			flag_of("health-flag-lazy") == "lazy"
+			and flag_of("health-flag-eager") == "eager"
+			and flag_of("health-flag-dep") == "lazy"
+		then
+			print("  ✓ health: lazy/eager follows entry.eager, including lazy=true and dependency-only specs")
+			passed = passed + 1
+		else
+			print(
+				("  ✗ health lazy/eager: lazy=%s eager=%s dep=%s"):format(
+					tostring(flag_of("health-flag-lazy")),
+					tostring(flag_of("health-flag-eager")),
+					tostring(flag_of("health-flag-dep"))
+				)
+			)
 			failed = failed + 1
 		end
 	end
