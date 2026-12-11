@@ -199,11 +199,11 @@ end
 --- One token for what the loader knows about an id. Health reports the load state laze owns; it never re-derives it
 --- from 'runtimepath' (issue #93). `config!` still means the plugin loaded and sourced — only `config` threw.
 ---@param r? LazeLoadRecord
----@param has_route boolean
+---@param entry LazeEntry
 ---@return string
-local function load_state(r, has_route)
+local function load_state(r, entry)
 	if not r then
-		return has_route and "lazy" or "eager"
+		return entry.eager and "eager" or "lazy"
 	end
 	if r.failed then
 		return "FAILED"
@@ -217,7 +217,7 @@ local function load_state(r, has_route)
 	if r.processed then
 		return r.hooks and "loaded" or "loading"
 	end
-	return has_route and "lazy" or "eager"
+	return entry.eager and "eager" or "lazy"
 end
 
 function M.health()
@@ -233,14 +233,13 @@ function M.health()
 		local installed = entry.dir and vim.fn.isdirectory(entry.dir) == 1
 			or (
 				entry.pkg
-				and #vim.fn.glob(glob_escape(data_dir .. "/site/pack/") .. "*/opt/" .. glob_escape(entry.pkg), false, true)
-					> 0
+				and #vim.fn.glob(glob_escape(data_dir .. "/site/pack/") .. "*/opt/" .. glob_escape(entry.pkg), true, true) > 0
 			)
 		lines[#lines + 1] = ("%-30s %s %s %s"):format(
 			id,
 			installed and "installed" or "MISSING",
-			entry.has_route and "lazy" or "eager",
-			load_state(records[id], entry.has_route == true)
+			entry.eager and "eager" or "lazy",
+			load_state(records[id], entry)
 		)
 	end
 	table.sort(lines)

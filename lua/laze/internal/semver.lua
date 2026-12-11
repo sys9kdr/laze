@@ -155,11 +155,19 @@ end
 ---@param range vim.VersionRange
 ---@return vim.VersionRange
 local function with_lower_prerelease(spec, range)
+	-- lazy/manage/semver.lua lowercases the whole bound before parsing (`spec:lower()`). vim.version.range keeps the
+	-- prerelease case on newer Neovim (nightly), so normalize the parse here to keep parity independent of the version.
+	local normalized_ok, normalized = pcall(vim.version.range, spec:lower())
+	if normalized_ok and type(normalized) == "table" and type(normalized.has) == "function" then
+		range = normalized
+	end
 	local lower = spec
 	local hyphen = spec:find(" - ", 1, true)
 	if hyphen then
 		lower = spec:sub(1, hyphen - 1)
 	end
+	-- lazy.nvim lowercases the whole bound (`spec:lower()` in lazy/manage/semver.lua), so its prerelease tag is
+	-- case-insensitive: `1.2.3-RC.1` accepts `1.2.3-rc.1` and rejects the uppercase spelling. Keep parity.
 	local version = lower:lower():match("^[%^=<>~]*(.*)$") or ""
 	version = version:gsub("%.[%*x]", "")
 	local ok, parsed = pcall(vim.version.parse, version)

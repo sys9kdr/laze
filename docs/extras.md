@@ -30,7 +30,7 @@ One command with subcommands (lazy.nvim-style, tab-completed):
 | `:Laze update`     | `vim.pack.update()` for managed plugins                    |
 | `:Laze clean`      | list managed plugins missing from the last setup (dry-run) |
 | `:Laze clean!`     | delete them via `vim.pack.del` (inactive only)             |
-| `:Laze health`     | per-plugin install, route and load-state report            |
+| `:Laze health`     | per-plugin install, eager/lazy intent and load-state report |
 | `:Laze reload`     | re-run the last `setup()` (dev loop); keeps load state     |
 | `:Laze reload <n>` | force plugin `n`'s load: re-source `plugin/`, run `config` |
 
@@ -43,7 +43,7 @@ The desired set is exactly the specs from the last `setup()`; laze itself is nev
 A missing or unparseable lockfile is ignored, so detection never turns it into an error.
 `clean` and `health` reuse the compiled table from the last `setup()` and never recompile, so compile-time diagnostics are not repeated.
 `clean!` skips plugins that are active in the current session (plain `vim.pack.del` refuses them) and warns which need a restart.
-`:Laze health` covers the spec and load side: install state (`installed`/`MISSING`), route kind (`lazy`/`eager`), and the load state laze owns — `loaded`, `loading`, `pending` (waiting for the VimEnter finalizer), `config!` (sourced and configured, but `config` threw), `FAILED` (a `require`/load error), or `lazy`/`eager` for a plugin that has not loaded yet. Install, lockfile and `active` state beyond `MISSING` belong to `vim.pack` — use `:checkhealth vim.pack` for those.
+`:Laze health` covers the spec and load side: install state (`installed`/`MISSING`), load intent (`lazy`/`eager`, from the compile's `entry.eager`), and the load state laze owns — `loaded`, `loading`, `pending` (waiting for the VimEnter finalizer), `config!` (sourced and configured, but `config` threw), `FAILED` (a `require`/load error), or `lazy`/`eager` for a plugin that has not loaded yet. Install, lockfile and `active` state beyond `MISSING` belong to `vim.pack` — use `:checkhealth vim.pack` for those.
 Unknown subcommands warn with the valid list instead of throwing.
 
 Prefer your own names?

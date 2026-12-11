@@ -187,13 +187,63 @@ local function build_plan(compiled, opts)
 		cond_ok = cond_ok or c
 	end
 
+	-- A disabled plugin must contribute no route at all: command stubs, autocmds, module preloads and key maps are
+	-- as absent as they are in lazy.nvim, not merely inert when the trigger fires (#103).
+	---@param ids string[]
+	---@return string[]
+	local function allowed_ids(ids)
+		local out = {}
+		for _, id in ipairs(ids) do
+			if enabled_ok[id] and cond_ok[id] then
+				out[#out + 1] = id
+			end
+		end
+		return out
+	end
+
+	local event_routes = {}
+	for event, variants in pairs(routes.events) do
+		local kept = {}
+		for _, variant in ipairs(variants) do
+			local ids = allowed_ids(variant.ids)
+			if #ids > 0 then
+				kept[#kept + 1] = { pattern = variant.pattern, ids = ids }
+			end
+		end
+		if #kept > 0 then
+			event_routes[event] = kept
+		end
+	end
+	local ft_routes = {}
+	for ft, ids in pairs(routes.fts) do
+		local live = allowed_ids(ids)
+		if #live > 0 then
+			ft_routes[ft] = live
+		end
+	end
+	local cmd_routes = {}
+	for cmd, ids in pairs(routes.cmds) do
+		local live = allowed_ids(ids)
+		if #live > 0 then
+			cmd_routes[cmd] = live
+		end
+	end
+	local module_routes = {}
+	for modname, ids in pairs(routes.modules or {}) do
+		local live = allowed_ids(ids)
+		if #live > 0 then
+			module_routes[modname] = live
+		end
+	end
+
 	-- Pin it: plugin code or another manager may replace _G.require later.
 	local original_require = require
 
 	-- `:packadd` sources plugin/ and ftdetect/ but not after/plugin (startup only), so post-startup loads need this.
 	-- Sorted to match the startup after/plugin phase. The dir is escaped: plugin dirs may contain glob magic.
+	-- `nosuf = true`: 'wildignore' and 'suffixes' must not hide a plugin's own files.
 	local function source_after_plugin(dir)
-		local files = vim.fn.glob(glob_escape(dir) .. "/after/plugin/**/*.{lua,vim}", false, true)
+		local files = vim.fn.glob(glob_escape(dir) .. "/after/plugin/**/*.{lua,vim}", true, true)
 		table.sort(files)
 		for _, file in ipairs(files) do
 			pcall(vim.cmd.source, file)
@@ -201,7 +251,7 @@ local function build_plan(compiled, opts)
 	end
 
 	local function source_glob(dir, pattern)
-		for _, file in ipairs(vim.fn.glob(glob_escape(dir) .. pattern, false, true)) do
+		for _, file in ipairs(vim.fn.glob(glob_escape(dir) .. pattern, true, true)) do
 			pcall(vim.cmd.source, file)
 		end
 	end
@@ -342,8 +392,30 @@ local function build_plan(compiled, opts)
 		end
 	end
 
+	-- A shared `after` dependency may have been deferred by an earlier startup load (the current-ft pass runs before
+	-- the eager loop). An eager load must configure that dependency before itself, so run its hooks now and leave only
+	-- the finalizer's sourcing behind (#105).
+	---@param id string
+	---@param seen? table<string, boolean>
+	local function finalize_pending_tree(id, seen)
+		seen = seen or {}
+		if seen[id] then
+			return
+		end
+		seen[id] = true
+		local r = loader.by_id[id]
+		if not waits_for_finalizer(r) then
+			return
+		end
+		local entry = r.pending.entry
+		for _, dep in ipairs(entry.after or {}) do
+			finalize_pending_tree(dep, seen)
+		end
+		run_hooks(id, entry, r.pending.start, r.pending.dir, { partial = true })
+	end
+
 	local function finalize_startup_pending()
-		local ft_ids = routes.fts[vim.bo.filetype]
+		local ft_ids = ft_routes[vim.bo.filetype]
 		local finalized_ft = false
 		for _, id in ipairs(loader.pending_order) do
 			local r = loader.by_id[id]
@@ -440,7 +512,7 @@ local function build_plan(compiled, opts)
 				-- Escape glob magic in both literal parts (stdpath and the spec name may contain it); only the `*`
 				-- pack-phase segment stays a pattern.
 				local found =
-					vim.fn.glob(glob_escape(data_dir .. "/site/pack/") .. "*/opt/" .. glob_escape(entry.pkg), false, true)
+					vim.fn.glob(glob_escape(data_dir .. "/site/pack/") .. "*/opt/" .. glob_escape(entry.pkg), true, true)
 				plugin_dir = found[1]
 				if plugin_dir then
 					-- `packadd!` for startup (Neovim's own phases source) and for the tree-load activation pass
@@ -598,6 +670,10 @@ local function build_plan(compiled, opts)
 				cursor[depth] = i + 1
 				local dep = deps[i]
 				local dep_r = loader.by_id[dep]
+				if dep_r and dep_r.processed and eager_depth > 0 then
+					-- Only queued for VimEnter so far; an eager dependent needs its config first.
+					finalize_pending_tree(dep)
+				end
 				if not (dep_r and dep_r.processed) then
 					local has_cycle = false
 					for j = 1, depth do
@@ -634,6 +710,11 @@ local function build_plan(compiled, opts)
 		return r ~= nil and r.hooks == true
 	end
 
+	-- `init` runs once for every enabled plugin before any load. Defined ahead of load_for_build so a build queued by
+	-- setup() (which loads through that path before the plan runs) cannot configure a plugin before its `init` (#106).
+	local init_ran = false
+	local run_inits
+
 	-- The PackChanged build path and `:Laze reload <name>` (issue #93): run the plugin's load through this plan —
 	-- activate, source, config — so a build never sources outside the load machinery and leaving config behind.
 	-- Never `:packadd`: it resolves by basename through a glob across 'packpath', skipping a dir containing glob
@@ -647,6 +728,7 @@ local function build_plan(compiled, opts)
 	---@return boolean ran
 	---@return string? why when `ran` is false: "unknown" | "disabled" | "cond" | "processed" | "failed" | "no-hooks"
 	local function load_for_build(id, dir, force)
+		run_inits()
 		local entry = registry[id]
 		if not entry then
 			return false, "unknown"
@@ -666,7 +748,7 @@ local function build_plan(compiled, opts)
 			if not dir and entry.pkg then
 				-- The registry entry exists once vim.pack has installed it; a missing dir is reported by the build.
 				local found =
-					vim.fn.glob(glob_escape(data_dir .. "/site/pack/") .. "*/opt/" .. glob_escape(entry.pkg), false, true)
+					vim.fn.glob(glob_escape(data_dir .. "/site/pack/") .. "*/opt/" .. glob_escape(entry.pkg), true, true)
 				dir = found[1]
 			end
 		end
@@ -727,7 +809,7 @@ local function build_plan(compiled, opts)
 	-- Captured so a stale plan's trigger cannot consume an entry of the plan that replaced it.
 	local triggers = {}
 	submodule_triggers = triggers
-	for modname, ids in pairs(routes.modules or {}) do
+	for modname, ids in pairs(module_routes) do
 		installed_preloads[modname] = true
 		local function consume()
 			package.preload[modname] = nil
@@ -749,28 +831,32 @@ local function build_plan(compiled, opts)
 		table.insert(package.loaders, submodule_searcher)
 	end
 
-	local init_ran = false
-	return function()
+	run_inits = function()
 		-- lazy.nvim parity: `init` runs once at startup for every enabled plugin whose `cond` passes, before any load.
 		-- lazy.nvim's own order is unspecified; sorting by id keeps recompiles deterministic. The plan closure can be
 		-- invoked repeatedly, so this pass is one-shot.
-		if not init_ran then
-			init_ran = true
-			local init_ids = {}
-			for id, entry in pairs(registry) do
-				if entry.init and enabled_ok[id] and cond_ok[id] then
-					table.insert(init_ids, id)
-				end
-			end
-			table.sort(init_ids)
-			for _, id in ipairs(init_ids) do
-				local entry = registry[id]
-				local ok_init, err_init = pcall(entry.init, plugin_view(id, entry, data_dir))
-				if not ok_init then
-					require("laze.internal.diag").warn(("init failed for %s: %s"):format(id, tostring(err_init)))
-				end
+		if init_ran then
+			return
+		end
+		init_ran = true
+		local init_ids = {}
+		for id, entry in pairs(registry) do
+			if entry.init and enabled_ok[id] and cond_ok[id] then
+				table.insert(init_ids, id)
 			end
 		end
+		table.sort(init_ids)
+		for _, id in ipairs(init_ids) do
+			local entry = registry[id]
+			local ok_init, err_init = pcall(entry.init, plugin_view(id, entry, data_dir))
+			if not ok_init then
+				require("laze.internal.diag").warn(("init failed for %s: %s"):format(id, tostring(err_init)))
+			end
+		end
+	end
+
+	return function()
+		run_inits()
 
 		-- Keymaps and command stubs have no group to clear. The sweep bodies parse only on a rebuild, when a previous plan left stubs.
 		if #installed_keys > 0 then
@@ -804,14 +890,14 @@ local function build_plan(compiled, opts)
 			end,
 		})
 
-		if next(routes.events) then
+		if next(event_routes) then
 			local group = routes_group
 			-- One autocmd per bucket of (event, pattern) variants, keyed by pattern: one API call per bucket instead of per
 			-- event (~1.3 us each). `once` self-deletes per row, so the callback filters on ev.event to load only that
 			-- event's ids.
 			local buckets = {} ---@type table<string, { pattern?: string, names: string[], routes: {event: string, ids: string[]}[] }>
 			local border = {}
-			for event, variants in pairs(routes.events) do
+			for event, variants in pairs(event_routes) do
 				if event == "VeryLazy" then
 					-- Synthetic event: lazy.nvim maps VeryLazy to User VeryLazy, emitted by the UIEnter handler above.
 					local verylazy_ids = {}
@@ -856,14 +942,14 @@ local function build_plan(compiled, opts)
 			end
 		end
 
-		if next(routes.fts) then
+		if next(ft_routes) then
 			local group = routes_group
 			-- One FileType autocmd for all triggers (per-ft autocmds cost ~15 us each at startup).
 			vim.api.nvim_create_autocmd("FileType", {
 				group = group,
 				pattern = "*",
 				callback = function(ev)
-					local ids = routes.fts[ev.match]
+					local ids = ft_routes[ev.match]
 					if ids then
 						require("laze.internal.dispatch").ft(ev, ids, load_with_deps)
 					end
@@ -874,7 +960,7 @@ local function build_plan(compiled, opts)
 			-- the one event it needed already passed. Catch up the current buffer after registering routes. During startup
 			-- this stays `:packadd!` only, so Neovim's plugin/ phase keeps its exactly-once sourcing.
 			local function load_current_ft()
-				local current_ids = routes.fts[vim.bo.filetype]
+				local current_ids = ft_routes[vim.bo.filetype]
 				if current_ids then
 					for _, id in ipairs(current_ids) do
 						load_with_deps(id)
@@ -893,7 +979,7 @@ local function build_plan(compiled, opts)
 			end
 		end
 
-		if next(routes.cmds) then
+		if next(cmd_routes) then
 			local group = routes_group
 			-- One CmdUndefined autocmd for all triggers (per-cmd autocmds cost ~12 us each at startup). Misfires are rare, so
 			-- the O(1) lookup is free.
@@ -901,7 +987,7 @@ local function build_plan(compiled, opts)
 				group = group,
 				pattern = "*",
 				callback = function(ev)
-					local ids = routes.cmds[ev.match]
+					local ids = cmd_routes[ev.match]
 					if ids then
 						require("laze.internal.dispatch").cmd(ev, ids, startup_cmd_calls, load_with_deps)
 					end
@@ -914,7 +1000,7 @@ local function build_plan(compiled, opts)
 				group = group,
 				once = true,
 				callback = function()
-					require("laze.internal.dispatch").install_cmd_stubs(routes.cmds, startup_cmd_calls, load_with_deps)
+					require("laze.internal.dispatch").install_cmd_stubs(cmd_routes, startup_cmd_calls, load_with_deps)
 				end,
 			})
 		end
@@ -972,7 +1058,21 @@ local function build_plan(compiled, opts)
 				end
 			end
 			if #ids > 0 and rhs ~= false then
+				local function all_processed()
+					for _, id in ipairs(ids) do
+						local r = loader.by_id[id]
+						if not (r and r.processed) then
+							return false
+						end
+					end
+					return true
+				end
 				local function install(buf)
+					-- A takeover map only exists to load the plugin. Once every plugin behind it is loaded, installing it
+					-- in a new buffer would overwrite the plugin's own ftplugin mapping (issue #100).
+					if buf and rhs == nil and all_processed() then
+						return
+					end
 					local function map_opts(desc)
 						local map_options = { desc = desc }
 						if group_entry.silent ~= nil then
