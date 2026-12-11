@@ -15,7 +15,7 @@ BENCH_JIT_N ?= 100
 .PHONY: help test test-fast test-perf test-unit test-subset typecheck lint lint-tests \
 	fmt fmt-check fast check e2e \
 	bench bench-lua bench-compile bench-compare bench-breakdown bench-parse \
-	bench-jit bench-jit-pro
+	bench-jit bench-jit-pro bench-verylazy
 
 # --- help ---
 
@@ -94,3 +94,6 @@ bench-jit: ## JIT A/B oracle (fresh process/row; BENCH_JIT_N=100)
 bench-jit-pro: ## JIT A/B oracle, probe workload (JIT=on|off, BENCH_JIT_N=100)
 	WORKLOAD=probe JIT=on N=$(BENCH_JIT_N) $(NVIM) --clean -l tests/benchmarks/jit_ab.lua
 	WORKLOAD=probe JIT=off N=$(BENCH_JIT_N) $(NVIM) --clean -l tests/benchmarks/jit_ab.lua
+
+bench-verylazy: ## VeryLazy no-UI fallback branch cost (N=2000, ROUNDS=7)
+	N=$${N:-2000} ROUNDS=$${ROUNDS:-7} $(NVIM) --clean -u NONE -l tests/benchmarks/verylazy_fallback.lua

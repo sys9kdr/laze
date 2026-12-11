@@ -278,6 +278,18 @@ Zero-based audit 2026-09 (5 profilers, all claims warmed best-of-N or spawned me
   All kept.
 - **`resolve_src` further work**: byte/`sub` form already landed; the remaining per-spec cost is table construction (compile purity forbids reuse) — no further action.
 
+### plan.lua: VeryLazy no-UI fallback costs ~5 µs, and a real TUI never reaches it (2026-12, issue #88)
+
+#87 routes a plan built during startup without a UI to a one-shot `VimEnter` autocmd plus one `vim.schedule` emit, so `--embed`/`--listen` servers cannot emit before the UI attaches (and cannot double-fire).
+The pty probes confirm the branch split: a TUI has `#nvim_list_uis() == 1` when init builds the plan, so `laze_routes` holds no fallback `VimEnter` autocmd; `--headless` and a `--listen` server built without a UI arm it and emit exactly once one tick after startup; a late `--remote-ui` attach stays quiet.
+The same rows reproduce on 0.12.0, 0.12.6, and nightly (0.14.0-dev); 0.10/0.11 are below laze's `vim.pack` minimum.
+`tests/run.lua` pins all three shapes on the CI matrix (0.12.0 + nightly) behind a Linux + `script` guard.
+
+`make bench-verylazy` (in-process N=2000, ROUNDS=7, median, three fresh processes):
+old synchronous emit 0.20–0.24 µs with no listener / 1.24–1.33 µs with one; new branch ≈6.5 µs (`nvim_create_autocmd` 4.85–4.95 + `vim.schedule` 0.20–0.26 + emit 1.39–1.51), i.e. **+5.2 µs with a listener, +6.3 µs without**.
+Registration dominates; ~5 µs is far under the ±100 µs fresh-process noise floor, so this branch has no end-to-end A/B and no perf threshold.
+Accepted: one autocmd is the price of keeping VeryLazy plugins off the startup path without losing the late-UI case; a real TUI pays none because the branch is not reached.
+
 ## Open items
 
 - Startup parsing is one module per component: setup parses only compile + plan + init (~0.8–0.95 ms; the `internal/` helpers are required inline at first use).

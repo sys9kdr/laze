@@ -4953,6 +4953,139 @@ vim.api.nvim_create_autocmd("VimEnter", {
 	end
 end
 
+-- pty shapes (issue #88): the no-UI fallback must stay unarmed when a real UI is already up at plan build, and a
+-- --listen server that arms it must still emit exactly once when a --remote-ui attaches late. `script` is the pty
+-- allocator; the probe writes "tag uis@build armed@build ran armed@report uis@report" so the same init file can
+-- serve all three shapes.
+do
+	if vim.fn.has("linux") == 1 and vim.fn.executable("script") == 1 then
+		local tmp = vim.fn.tempname()
+		vim.fn.mkdir(tmp, "p")
+		local init_file = tmp .. "/probe.lua"
+		local fd = io.open(init_file, "w")
+		fd:write(([[
+vim.opt.rtp:prepend(%q)
+local out = assert(vim.env.VL_OUT)
+local shape = assert(vim.env.VL_SHAPE)
+local ran = 0
+vim.api.nvim_create_autocmd("User", { pattern = "VeryLazy", callback = function() ran = ran + 1 end })
+local laze = require("laze")
+local uis_at_build = #vim.api.nvim_list_uis()
+laze.build_plan(laze.compile({ { dir = vim.fn.tempname(), name = "vl-shape", event = "BufReadPost" } }))()
+local function armed()
+	local n = 0
+	for _ in ipairs(vim.api.nvim_get_autocmds({ group = "laze_routes", event = "VimEnter" })) do
+		n = n + 1
+	end
+	return n
+end
+local armed_at_build = armed()
+local function report(tag)
+	vim.fn.writefile({
+		("%%s %%d %%d %%d %%d %%d"):format(tag, uis_at_build, armed_at_build, ran, armed(), #vim.api.nvim_list_uis()),
+	}, out)
+	vim.cmd("qa!")
+end
+local ui_seen = false
+vim.api.nvim_create_autocmd("UIEnter", {
+	once = true,
+	callback = function()
+		ui_seen = true
+		if shape == "server" then
+			vim.defer_fn(function() report("server+ui") end, 150)
+		end
+	end,
+})
+vim.api.nvim_create_autocmd("VimEnter", {
+	once = true,
+	callback = function()
+		vim.defer_fn(function()
+			if shape ~= "server" then
+				report(shape)
+			elseif not ui_seen then
+				report("server+timeout")
+			end
+		end, shape == "server" and 5000 or 150)
+	end,
+})
+	]]):format(vim.fn.getcwd()))
+		fd:close()
+
+		local function read_result(path)
+			if vim.fn.filereadable(path) ~= 1 then
+				return "<missing>"
+			end
+			return table.concat(vim.fn.readfile(path), " ")
+		end
+		local function check(label, got, expected)
+			if got == expected then
+				print("  ✓ VeryLazy: " .. label)
+				passed = passed + 1
+			else
+				print(("  ✗ VeryLazy: %s — got %q, expected %q"):format(label, got, expected))
+				failed = failed + 1
+			end
+		end
+
+		-- A real TUI: UIEnter is already queued when init runs, so the fallback branch (and its VimEnter autocmd)
+		-- must not exist; VeryLazy rides the one-shot UIEnter emitter.
+		local tui_result = tmp .. "/tui.out"
+		local tui_cmd = ("%s -u %s"):format(vim.fn.shellescape(vim.v.progpath), vim.fn.shellescape(init_file))
+		vim
+			.system({ "script", "-qec", tui_cmd, "/dev/null" }, {
+				env = { TERM = "xterm-256color", VL_SHAPE = "tui", VL_OUT = tui_result },
+				timeout = 30000,
+			})
+			:wait()
+		check("TUI has a UI at build, leaves the fallback unarmed, emits once", read_result(tui_result), "tui 1 0 1 0 1")
+
+		-- Headless: no UI at build, so the fallback is armed and emits one tick after startup.
+		local headless_result = tmp .. "/headless.out"
+		vim
+			.system({ vim.v.progpath, "-u", init_file, "--headless" }, {
+				env = { VL_SHAPE = "headless", VL_OUT = headless_result },
+				timeout = 30000,
+			})
+			:wait()
+		check("headless arms the fallback and emits once after startup", read_result(headless_result), "headless 0 1 1 0 0")
+
+		-- --listen server with a late --remote-ui: armed at build, emitted once either way, and the UI attach must
+		-- not re-fire it. The client needs a pty too, hence `script`.
+		local server_result = tmp .. "/server.out"
+		local sock = tmp .. "/nvim.sock"
+		local server = vim.system({ vim.v.progpath, "-u", init_file, "--headless", "--listen", sock }, {
+			env = { VL_SHAPE = "server", VL_OUT = server_result },
+			timeout = 30000,
+		})
+		local ready = vim.wait(5000, function()
+			return vim.uv.fs_stat(sock) ~= nil
+		end, 10)
+		if ready then
+			local client_cmd = ("%s --server %s --remote-ui"):format(
+				vim.fn.shellescape(vim.v.progpath),
+				vim.fn.shellescape(sock)
+			)
+			local client = vim.system({ "script", "-qec", client_cmd, "/dev/null" }, {
+				env = { TERM = "xterm-256color" },
+				timeout = 30000,
+			})
+			server:wait()
+			client:wait()
+		else
+			server:kill(9)
+			server:wait()
+		end
+		check(
+			"--listen + late --remote-ui emits once and does not re-fire",
+			read_result(server_result),
+			"server+ui 0 1 1 0 1"
+		)
+		vim.fn.delete(tmp, "rf")
+	else
+		print("  - VeryLazy: pty shapes skipped (needs Linux + script)")
+	end
+end
+
 -- extras: opt-in modules are never required by the core. on_load/on_fail wiring is core API and is exercised by the e2e
 -- test; no wrapper module needed.
 do
