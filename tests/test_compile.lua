@@ -1104,7 +1104,11 @@ local rejection_cases = {
 	-- silently make the plugin eager (wave2 review).
 	{ { "folke/x.nvim", name = "x", ft = { lua = true } }, "ft must be an array", "map-shaped ft rejected" },
 	{ { "folke/x.nvim", name = "x", cmd = { [2] = "X" } }, "cmd must be an array", "sparse cmd rejected" },
-	{ { "folke/x.nvim", name = "x", event = { pattern = "*.rs" } }, "event must be an array", "event map without event rejected" },
+	{
+		{ "folke/x.nvim", name = "x", event = { pattern = "*.rs" } },
+		"event must be an array",
+		"event map without event rejected",
+	},
 	{ { "folke/x.nvim", name = "x", keys = { lhs = "<F9>" } }, "keys must be an array", "map-shaped keys rejected" },
 	{ { "folke/x.nvim", name = "x", after = { y = true } }, "after must be an array", "map-shaped after rejected" },
 	{
@@ -1124,7 +1128,11 @@ local rejection_cases = {
 		"sparse module rejected",
 	},
 	{ { "folke/x.nvim", name = "x", dev_path = "" }, "dev_path must be a non-empty string", "empty dev_path rejected" },
-	{ { "folke/x.nvim", name = "x", dev_path = true }, "dev_path must be a non-empty string", "boolean dev_path rejected" },
+	{
+		{ "folke/x.nvim", name = "x", dev_path = true },
+		"dev_path must be a non-empty string",
+		"boolean dev_path rejected",
+	},
 	{ { "folke/x.nvim", name = "x", dev = 42 }, "dev must be a boolean or a path string", "numeric dev rejected" },
 	{
 		{ "folke/x.nvim", name = "x", keys = { { lhs = "a", rhs = 42 } } },

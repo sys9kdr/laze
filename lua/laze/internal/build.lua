@@ -86,9 +86,7 @@ function M.run(build, plugin)
 			{ cwd = plugin.dir, text = true },
 			vim.schedule_wrap(function(result)
 				if result.code ~= 0 or (result.signal or 0) ~= 0 then
-					return finish(
-						("exit %d (signal %d): %s"):format(result.code, result.signal or 0, result.stderr or "")
-					)
+					return finish(("exit %d (signal %d): %s"):format(result.code, result.signal or 0, result.stderr or ""))
 				end
 				step(i + 1)
 			end)
