@@ -123,7 +123,9 @@ function M.clean(bang)
 	---@type table<string, { active: boolean, hidden: boolean }>
 	local state = {}
 	for _, p in ipairs(installed_plugins()) do
-		if p.path ~= self and not desired[p.name] then
+		-- self == nil (loaded outside the lua/laze tree) must not also hide
+		-- lockfile-only entries, whose path is nil too.
+		if (self == nil or p.path ~= self) and not desired[p.name] then
 			stale[#stale + 1] = p.name
 			state[p.name] = { active = p.active, hidden = p.hidden == true }
 		end

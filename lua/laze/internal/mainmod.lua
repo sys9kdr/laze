@@ -1,7 +1,7 @@
 -- Main-module resolution for the desugared `config = true` closure. Separate file so its parse cost is paid only when a
 -- plugin actually loads. lazy.nvim's Util.normname, kept equivalent so both pick the same module.
 local function norm_module_name(name)
-	return name:lower():gsub("^n?vim%-", ""):gsub("%.n?vim$", ""):gsub("[%.%-]lua", ""):gsub("[^a-z]+", "")
+	return (name:lower():gsub("^n?vim%-", ""):gsub("%.n?vim$", ""):gsub("[%.%-]lua", ""):gsub("[^a-z]+", ""))
 end
 
 --- Resolve a plugin's `main` module like lazy.nvim when `opts` or `config = true` has no explicit main.
@@ -45,7 +45,7 @@ local function get_main(plugin_dir, name)
 				topname = entry_name
 			end
 		end
-		if topname and not seen[topname] then
+		if topname and topname ~= "" and not seen[topname] then
 			seen[topname] = true
 			if norm_module_name(topname) == normname then
 				return topname
