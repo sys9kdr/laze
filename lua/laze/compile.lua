@@ -472,8 +472,23 @@ local function warn_unsupported(spec, idx, spec_id, warned, notify)
 	end
 end
 
+-- Dense 1..n only: ipairs stops at the first hole, so a map-shaped or sparse
+-- table (ft = { lua = true }, module = { [1] = "a", [3] = "b" }) would
+-- silently drop entries and turn a lazy spec eager. Empty counts as dense;
+-- empty-array semantics stay as they were.
+local function is_dense_array(v)
+	local n = 0
+	for _ in pairs(v) do
+		n = n + 1
+		if v[n] == nil then
+			return false
+		end
+	end
+	return true
+end
+
 local function is_string_array(v)
-	if type(v) ~= "table" then
+	if type(v) ~= "table" or not is_dense_array(v) then
 		return false
 	end
 	for _, item in ipairs(v) do
@@ -500,6 +515,13 @@ local function validate_triggers(spec, idx, spec_id)
 		elseif value == "" then
 			-- Would match everything (FileType "") or raise at plan time.
 			bad(field, "must not be empty")
+		elseif type(value) == "table" and not is_dense_array(value) then
+			-- The one valid map form is event = { event = ..., pattern = ... }
+			-- with no array part; anything else map-shaped or sparse would be
+			-- read as empty by ipairs and silently make the plugin eager.
+			if not (field == "event" and value.event ~= nil and #value == 0) then
+				bad(field, "must be an array — map-shaped or sparse tables would silently drop entries")
+			end
 		end
 	end
 
@@ -671,6 +693,13 @@ local function validate_spec(spec, idx, warned, notify, warn)
 	if spec.dev == "" then
 		warn(("spec [%d] (%s) has dev='' — ignored"):format(idx, spec_id))
 	end
+	if spec.dev ~= nil and type(spec.dev) ~= "boolean" and type(spec.dev) ~= "string" then
+		err("dev must be a boolean or a path string")
+	end
+	-- dev_path = "" is truthy, so resolution would replace src with "".
+	if spec.dev_path ~= nil and (type(spec.dev_path) ~= "string" or spec.dev_path == "") then
+		err("dev_path must be a non-empty string")
+	end
 
 	if spec.init ~= nil and type(spec.init) ~= "function" then
 		err("init must be a function")
@@ -705,7 +734,7 @@ local function validate_spec(spec, idx, warned, notify, warn)
 		end
 	end
 	if spec.after ~= nil then
-		if type(spec.after) ~= "table" then
+		if type(spec.after) ~= "table" or not is_dense_array(spec.after) then
 			err("after must be an array of plugin ids")
 		end
 		for i, dep_id in ipairs(spec.after) do
@@ -719,6 +748,9 @@ local function validate_spec(spec, idx, warned, notify, warn)
 		if type(dependencies) ~= "string" and type(dependencies) ~= "table" then
 			err("dependencies must be a string, name array, or spec array")
 		elseif type(dependencies) == "table" then
+			if not is_dense_array(dependencies) then
+				err("dependencies must be a string, name array, or spec array")
+			end
 			for i, dep in ipairs(dependencies) do
 				if type(dep) ~= "string" and type(dep) ~= "table" then
 					err("dependencies[" .. i .. "] must be a string or spec table")
@@ -729,6 +761,9 @@ local function validate_spec(spec, idx, warned, notify, warn)
 	local build = spec.build
 	if build ~= nil and type(build) ~= "string" and type(build) ~= "function" and build ~= false then
 		if type(build) == "table" then
+			if not is_dense_array(build) then
+				err("build must be a string, function, false, or a list of strings/functions")
+			end
 			for i, item in ipairs(build) do
 				if type(item) ~= "string" and type(item) ~= "function" then
 					err("build[" .. i .. "] must be a string or function")
@@ -742,7 +777,14 @@ local function validate_spec(spec, idx, warned, notify, warn)
 	if module ~= nil and type(module) ~= "string" and type(module) ~= "table" and module ~= false then
 		err("module must be a string, array, or false")
 	end
+	if module == "" then
+		-- Would register an empty-string route: lazy forever, never loads.
+		err("module must not be empty — use false or omit it")
+	end
 	if type(module) == "table" then
+		if not is_dense_array(module) then
+			err("module must be an array — map-shaped or sparse tables would silently drop entries")
+		end
 		if #module == 0 then
 			err("module must not be an empty array — use false or omit it")
 		end
@@ -869,6 +911,9 @@ local function compile(specs, opts)
 	local dev_patterns = {}
 	if dev_opts and dev_opts.patterns ~= nil then
 		if type(dev_opts.patterns) ~= "table" then
+			error("compile: opts.dev.patterns must be an array of strings", 0)
+		end
+		if not is_dense_array(dev_opts.patterns) then
 			error("compile: opts.dev.patterns must be an array of strings", 0)
 		end
 		for i, pattern in ipairs(dev_opts.patterns) do
@@ -1109,7 +1154,7 @@ local function compile(specs, opts)
 		elseif type(norm.dev) == "string" and norm.dev ~= "" then
 			-- Per-plugin dev directory: ~ expands, absolute/relative stay verbatim.
 			dev_src = expand_home(norm.dev)
-		elseif norm.dev_path then
+		elseif type(norm.dev_path) == "string" and norm.dev_path ~= "" then
 			dev_src = expand_home(norm.dev_path)
 		elseif norm.dev == nil and norm.dir == nil and matches_dev_pattern(dev_patterns, resolved_src) then
 			-- A URL substring match acts like `dev = true` (`<dev_root>/<name>`) when the spec neither opts in nor out.

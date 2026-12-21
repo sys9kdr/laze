@@ -246,13 +246,13 @@ local function build_plan(compiled, opts)
 		local files = vim.fn.glob(glob_escape(dir) .. "/after/plugin/**/*.{lua,vim}", true, true)
 		table.sort(files)
 		for _, file in ipairs(files) do
-			pcall(vim.cmd.source, file)
+			pcall(vim.cmd.source, vim.fn.fnameescape(file))
 		end
 	end
 
 	local function source_glob(dir, pattern)
 		for _, file in ipairs(vim.fn.glob(glob_escape(dir) .. pattern, true, true)) do
-			pcall(vim.cmd.source, file)
+			pcall(vim.cmd.source, vim.fn.fnameescape(file))
 		end
 	end
 
@@ -1085,7 +1085,9 @@ local function build_plan(compiled, opts)
 					end
 					if type(rhs) == "string" and (rhs == "" or rhs:lower() == "<nop>") then
 						-- lazy.nvim: an empty rhs / <nop> is a static no-op mapping, not a load trigger.
-						local key_opts = map_opts(group_entry.desc)
+						-- Default desc even for the static map: a nil desc would make
+						-- dispatch.clear match any desc-less map on this lhs.
+						local key_opts = map_opts(group_entry.desc or "laze: load on key")
 						vim.keymap.set(mode, lhs, rhs, key_opts)
 						table.insert(installed_keys, { mode = mode, lhs = lhs, desc = key_opts.desc, buf = buf })
 					else

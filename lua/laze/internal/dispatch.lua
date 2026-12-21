@@ -258,6 +258,18 @@ end
 ---@param rhs string|fun()|nil
 ---@param buf? integer
 function M.keys(load, mode, lhs, ids, rhs, buf)
+	if rhs == false then
+		-- false means "never load" (compile/plan already filter it out; this
+		-- keeps a direct call from feedkeys(false)).
+		return
+	end
+	-- Capture before the load: config code may clobber v:count/v:register.
+	-- Replaying lhs alone loses the pending operator (dgc does nothing and
+	-- the plugin's o-map never fires) and the count (3<F9> arrives as 0).
+	local count = vim.v.count
+	local register = vim.v.register
+	local operator = vim.v.operator
+	local actual_mode = vim.api.nvim_get_mode().mode
 	if rhs == nil then
 		-- Delete the trigger before loading: after the load it would also delete the plugin's fresh map
 		-- (vim.keymap.del removes every map for this lhs in the mode). Other mode variants are separate maps
@@ -267,14 +279,37 @@ function M.keys(load, mode, lhs, ids, rhs, buf)
 	for _, id in ipairs(ids) do
 		load(id)
 	end
+	-- Prefix restoring what the user typed before lhs. Operator-pending
+	-- needs register+count+operator in front of either replay form. Plain
+	-- count/register only prefixes the lhs replay (the plugin's own map
+	-- then sees them as typed); prefixing a string rhs would corrupt it
+	-- (3<cmd>... never runs). Insert/cmdline modes take no prefix: it
+	-- would be typed as text.
+	local prefix = ""
+	if actual_mode:sub(1, 2) == "no" then
+		if register ~= '"' then
+			prefix = '"' .. register
+		end
+		if count > 0 then
+			prefix = prefix .. count
+		end
+		prefix = prefix .. operator
+	elseif rhs == nil and actual_mode:match("^[nvV\22]") then
+		if register ~= '"' then
+			prefix = '"' .. register
+		end
+		if count > 0 then
+			prefix = prefix .. count
+		end
+	end
 	if rhs == nil then
 		-- Replay the key so the plugin's own map handles it. Queue it BEFORE keys already behind the trigger
 		-- ('i'): with append, `gcA` would run `A` first and then insert `gc` literally instead of firing `gcA`.
-		vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes(lhs, true, false, true), "i", true)
+		vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes(prefix .. lhs, true, false, true), "i", true)
 	elseif type(rhs) == "function" then
 		rhs()
 	else
-		vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes(rhs, true, false, true), "i", true)
+		vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes(prefix .. rhs, true, false, true), "i", true)
 	end
 end
 
@@ -295,7 +330,9 @@ function M.clear(installed)
 			maps = {}
 		end
 		for _, km in ipairs(maps) do
-			if vim.api.nvim_replace_termcodes(km.lhs, true, true, true) == want and km.desc == k.desc then
+			-- k.desc nil must never match: km.desc == nil is every desc-less
+			-- user/plugin map on this lhs, not just our trigger.
+			if k.desc ~= nil and vim.api.nvim_replace_termcodes(km.lhs, true, true, true) == want and km.desc == k.desc then
 				del_map(k.mode, k.lhs, k.buf)
 				break
 			end
