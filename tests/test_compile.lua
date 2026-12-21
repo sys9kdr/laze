@@ -1100,6 +1100,40 @@ local rejection_cases = {
 	{ { "folke/x.nvim", name = "x", event = "" }, "must not be empty", "empty event rejected" },
 	{ { "folke/x.nvim", name = "x", keys = "" }, "must not be empty", "empty keys string rejected" },
 	{ { "folke/x.nvim", name = "x", keys = { "" } }, "must not be empty", "empty keys element rejected" },
+	-- Map-shaped / sparse arrays: ipairs would read these as empty and
+	-- silently make the plugin eager (wave2 review).
+	{ { "folke/x.nvim", name = "x", ft = { lua = true } }, "ft must be an array", "map-shaped ft rejected" },
+	{ { "folke/x.nvim", name = "x", cmd = { [2] = "X" } }, "cmd must be an array", "sparse cmd rejected" },
+	{
+		{ "folke/x.nvim", name = "x", event = { pattern = "*.rs" } },
+		"event must be an array",
+		"event map without event rejected",
+	},
+	{ { "folke/x.nvim", name = "x", keys = { lhs = "<F9>" } }, "keys must be an array", "map-shaped keys rejected" },
+	{ { "folke/x.nvim", name = "x", after = { y = true } }, "after must be an array", "map-shaped after rejected" },
+	{
+		{ "folke/x.nvim", name = "x", dependencies = { y = true } },
+		"dependencies must be a string, name array, or spec array",
+		"map-shaped dependencies rejected",
+	},
+	{
+		{ "folke/x.nvim", name = "x", build = { make = true } },
+		"build must be a string, function, false",
+		"map-shaped build rejected",
+	},
+	{ { "folke/x.nvim", name = "x", module = "" }, "module must not be empty", "empty module rejected" },
+	{
+		{ "folke/x.nvim", name = "x", module = { [1] = "a", [3] = "b" } },
+		"module must be an array",
+		"sparse module rejected",
+	},
+	{ { "folke/x.nvim", name = "x", dev_path = "" }, "dev_path must be a non-empty string", "empty dev_path rejected" },
+	{
+		{ "folke/x.nvim", name = "x", dev_path = true },
+		"dev_path must be a non-empty string",
+		"boolean dev_path rejected",
+	},
+	{ { "folke/x.nvim", name = "x", dev = 42 }, "dev must be a boolean or a path string", "numeric dev rejected" },
 	{
 		{ "folke/x.nvim", name = "x", keys = { { lhs = "a", rhs = 42 } } },
 		"keys[1].rhs must be a string, function, false",

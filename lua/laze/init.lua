@@ -225,13 +225,18 @@ function M.setup(specs, opts)
 		end
 	end
 	adding = true
-	if #eager_pack > 0 then
-		vim.pack.add(eager_pack, { load = false })
-	end
-	if #lazy_pack > 0 then
-		vim.pack.add(lazy_pack, { load = function() end })
-	end
+	local ok, err = pcall(function()
+		if #eager_pack > 0 then
+			vim.pack.add(eager_pack, { load = false })
+		end
+		if #lazy_pack > 0 then
+			vim.pack.add(lazy_pack, { load = function() end })
+		end
+	end)
 	adding = false
+	if not ok then
+		error(err)
+	end
 	-- Plugins installed by these adds must not load before their build has produced its artifacts.
 	if add_started_builds then
 		require("laze.internal.build").wait()
