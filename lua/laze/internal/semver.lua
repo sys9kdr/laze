@@ -27,6 +27,7 @@ local function is_version_token(s, i)
 	end
 
 	local numeric = 0
+	local components = 0
 	local wildcard = false
 	while i <= n do
 		b = s:byte(i)
@@ -38,9 +39,11 @@ local function is_version_token(s, i)
 				i = i + 1
 			until not is_digit(s:byte(i))
 			numeric = numeric + 1
+			components = components + 1
 		elseif is_wildcard(b) then
 			wildcard = true
 			i = i + 1
+			components = components + 1
 		else
 			break
 		end
@@ -53,7 +56,7 @@ local function is_version_token(s, i)
 			break
 		end
 	end
-	if numeric == 0 or numeric > 3 then
+	if numeric == 0 or components > 3 then
 		return false
 	end
 
@@ -168,10 +171,22 @@ local function with_lower_prerelease(spec, range)
 	end
 	-- lazy.nvim lowercases the whole bound (`spec:lower()` in lazy/manage/semver.lua), so its prerelease tag is
 	-- case-insensitive: `1.2.3-RC.1` accepts `1.2.3-rc.1` and rejects the uppercase spelling. Keep parity.
+	-- "<"/"<=" has no lower-bound prerelease (lower bound is 0.0.0), but a "<=" boundary
+	-- prerelease candidate itself must still match, so allow nil or the operand's prerelease.
 	local version = lower:lower():match("^[%^=<>~]*(.*)$") or ""
-	version = version:gsub("%.[%*x]", "")
-	local ok, parsed = pcall(vim.version.parse, version)
-	local want = ok and parsed and parsed.prerelease or nil
+	-- Strip wildcard components only from the numeric core; keep `.x` in prerelease/build identifiers.
+	local core, suffix = version:match("^([^%-%+]*)(.*)$")
+	core = core:gsub("%.[%*x]", "")
+	local ok, parsed = pcall(vim.version.parse, core .. suffix)
+	local operand_prerelease = ok and parsed and parsed.prerelease or nil
+	local want = operand_prerelease
+	local allow_nil = false
+	if lower:byte(1) == 60 then -- "<"
+		allow_nil = true
+		if lower:byte(2) ~= 61 then -- strict "<": operand prerelease is the excluded bound, not an allowed tag
+			want = nil
+		end
+	end
 
 	local wrapper = { from = range.from, to = range.to }
 	wrapper.has = function(_, candidate)
@@ -183,7 +198,8 @@ local function with_lower_prerelease(spec, range)
 			end
 			version_obj = parsed_obj
 		end
-		if (version_obj.prerelease or nil) ~= want then
+		local candidate_prerelease = version_obj.prerelease or nil
+		if candidate_prerelease ~= want and not (allow_nil and candidate_prerelease == nil) then
 			return false
 		end
 		return range:has(version_obj)

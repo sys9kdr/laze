@@ -59,6 +59,40 @@ local function build_rtp_index(data_dir)
 	return index
 end
 
+-- Cache `pack/*/opt/<pkg>` lookups: uninstalled packages would otherwise glob on every init/cond call.
+local pack_dir_cache = {}
+
+---@param data_dir string
+---@param pkg string
+---@return string?
+local function find_pack_dir(data_dir, pkg)
+	local key = data_dir .. "\0" .. pkg
+	local cached = pack_dir_cache[key]
+	if cached then
+		local stat = vim.uv.fs_stat(cached)
+		if stat and stat.type == "directory" then
+			return cached
+		end
+		pack_dir_cache[key] = nil
+	end
+	local found =
+		vim.fn.glob(vim.fn.escape(data_dir, "[]{}*?") .. "/site/pack/*/opt/" .. vim.fn.escape(pkg, "[]{}*?"), true, true)
+	-- First directory wins: a stray file under one pack name must not hide a
+	-- real install under another.
+	local dir
+	for _, candidate in ipairs(found) do
+		local stat = vim.uv.fs_stat(candidate)
+		if stat and stat.type == "directory" then
+			dir = candidate
+			break
+		end
+	end
+	if dir then
+		pack_dir_cache[key] = dir
+	end
+	return dir
+end
+
 --- The plugin table handed to `init` and `cond` (lazy.nvim passes its
 --- LazyPlugin). Only pre-install fields are meaningful.
 ---@param id string
@@ -66,9 +100,21 @@ end
 ---@param data_dir string
 ---@return table
 local function plugin_view(id, entry, data_dir)
+	local dir = entry.dir
+	if not dir and entry.pkg then
+		dir = data_dir .. "/site/pack/core/opt/" .. entry.pkg
+		-- vim.pack installs under pack/core, but a pre-existing install may sit
+		-- under another pack name (the loader globs pack/*/opt). Only pay the
+		-- glob when the core path is not a directory (a stray file there is
+		-- not an install).
+		local core_stat = vim.uv.fs_stat(dir)
+		if not (core_stat and core_stat.type == "directory") then
+			dir = find_pack_dir(data_dir, entry.pkg) or dir
+		end
+	end
 	return {
 		name = id,
-		dir = entry.dir or (entry.pkg and (data_dir .. "/site/pack/core/opt/" .. entry.pkg)),
+		dir = dir,
 		url = entry.src,
 		lazy = not entry.eager,
 	}
@@ -674,7 +720,10 @@ local function build_plan(compiled, opts)
 					-- Only queued for VimEnter so far; an eager dependent needs its config first.
 					finalize_pending_tree(dep)
 				end
-				if not (dep_r and dep_r.processed) then
+				-- A disabled/cond-false dep loads neither itself nor its subtree:
+				-- the DFS must not walk through it to its own deps (an eager
+				-- cond=false parent used to load its lazy deps this way).
+				if not (dep_r and dep_r.processed) and enabled_ok[dep] and cond_ok[dep] then
 					local has_cycle = false
 					for j = 1, depth do
 						if stack[j] == dep then
@@ -759,6 +808,18 @@ local function build_plan(compiled, opts)
 		r.config_failed = nil -- this path re-runs the hooks, so the last failure is superseded
 		-- A forced re-load supersedes the startup deferral: this path sources and runs the hooks right now.
 		r.pending = nil
+		-- A pack plugin with no install dir cannot load: running its config
+		-- would report success while health says MISSING, and a ':' build
+		-- would run without its commands. (A `dir` plugin is the user's own
+		-- path; its config may be self-contained, so it still runs.) A
+		-- forced retry after installation re-runs from here.
+		if not dir then
+			r.failed = true
+			if on_fail then
+				on_fail(id, "plugin is not installed")
+			end
+			return false, "failed"
+		end
 		if dir then
 			local on_rtp = false
 			for _, p in ipairs(vim.opt.rtp:get()) do
@@ -1117,7 +1178,7 @@ local function build_plan(compiled, opts)
 		-- Eager plugins load by `priority` (higher first, default 50), ties by id; spec order is not preserved.
 		local eager = {}
 		for _, entry in pairs(registry) do
-			if enabled_ok[entry.id] and entry.eager then
+			if enabled_ok[entry.id] and cond_ok[entry.id] and entry.eager then
 				table.insert(eager, entry)
 			end
 		end

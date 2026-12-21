@@ -33,7 +33,7 @@ function M.needs_activation(build)
 	if type(build) == "string" then
 		return build:sub(1, 1) == ":"
 	end
-	if type(build) == "function" then
+	if type(build) ~= "table" then
 		return false
 	end
 	for _, item in ipairs(build) do
@@ -71,6 +71,10 @@ function M.run(build, plugin)
 				return finish(tostring(err))
 			end
 			return step(i + 1)
+		elseif type(item) ~= "string" then
+			-- Compile validates build shapes, but a direct caller must not
+			-- crash here: the running counter would leak and wait() hang.
+			return finish(("invalid build item of type %s"):format(type(item)))
 		elseif item:sub(1, 1) == ":" then
 			-- LuaLS sees `vim.cmd` as a callable table, not a function.
 			---@diagnostic disable-next-line: param-type-mismatch

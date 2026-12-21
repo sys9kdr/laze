@@ -89,7 +89,7 @@ bench-parse: ## Parse-cost oracle (median-of-60 in-process load)
 	$(NVIM) --clean -l tests/benchmarks/parse_cost.lua
 
 bench-jit: ## JIT A/B oracle (fresh process/row; BENCH_JIT_N=100)
-	@for m in on off; do JIT=$$m N=$(BENCH_JIT_N) $(NVIM) --clean -l tests/benchmarks/jit_ab.lua; done
+	@set -e; for m in on off; do JIT=$$m N=$(BENCH_JIT_N) $(NVIM) --clean -l tests/benchmarks/jit_ab.lua; done
 
 bench-jit-pro: ## JIT A/B oracle, probe workload (JIT=on|off, BENCH_JIT_N=100)
 	WORKLOAD=probe JIT=on N=$(BENCH_JIT_N) $(NVIM) --clean -l tests/benchmarks/jit_ab.lua

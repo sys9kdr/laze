@@ -4,7 +4,7 @@ local SOURCE_FIELDS = { "dir", "url", "name" }
 local VERSION_REF_FIELDS = { "branch", "tag", "commit" }
 -- lazy.nvim accepts boolean or function for both cond and enabled; lazy and submodules are boolean-only.
 local FUNCTION_OR_BOOLEAN_FIELDS = { "cond", "enabled" }
-local BOOLEAN_FIELDS = { "lazy", "submodules" }
+local BOOLEAN_FIELDS = { "lazy", "submodules", "silent" }
 
 --- Copy so compile neither mutates nor shares input tables.
 local function copy_array(v)
@@ -58,6 +58,9 @@ end
 ---@param src string
 ---@return string
 local function strip_src_suffix(src)
+	if type(src) ~= "string" then
+		return ""
+	end
 	-- lazy.nvim and vim.pack both strip a trailing "/" then a trailing ".git" before taking the last path segment.
 	local name = src
 	if name:sub(-1) == "/" then
@@ -104,6 +107,29 @@ local function has_glob_magic(s)
 	return s:find("[%[%]{}*?]") ~= nil
 end
 
+--- A plugin directory name must be a single path segment and addressable through `:packadd`.
+---@param name string
+---@return string?
+local function invalid_pkg_name(name)
+	if type(name) ~= "string" or name == "" then
+		return "must be a non-empty string"
+	end
+	if name == "." or name == ".." then
+		return "must not be a relative path component"
+	end
+	for i = 1, #name do
+		local b = name:byte(i)
+		if b == 47 or b == 92 then -- "/" or "\"
+			return "must not contain path separators"
+		elseif b == 32 or (b >= 9 and b <= 13) then
+			return "must not contain whitespace"
+		elseif b < 32 or b == 127 then
+			return "must not contain control characters"
+		end
+	end
+	return nil
+end
+
 --- Expand a leading "~". Byte test, not `:match("^~")`: LuaJIT patterns run
 --- interpreted (~50 ns vs sub-ns on this hot path).
 ---@param path string
@@ -130,7 +156,14 @@ local function resolve_src(src, dir, url)
 			return vim.fn.expand(src)
 		elseif b1 == 47 or b1 == 46 then -- "/" or "."
 			return src
-		elseif src:sub(1, 8) == "https://" or src:sub(1, 7) == "http://" or src:sub(1, 4) == "git@" then
+		elseif
+			src:sub(1, 8) == "https://"
+			or src:sub(1, 7) == "http://"
+			or src:sub(1, 6) == "ssh://"
+			or src:sub(1, 6) == "git://"
+			or src:sub(1, 7) == "file://"
+			or src:sub(1, 4) == "git@"
+		then
 			return src
 		end
 		return "https://github.com/" .. src
@@ -234,8 +267,9 @@ end
 ---@param spec LazeSpec
 ---@param idx? integer
 ---@param range? vim.VersionRange Already validated by validate_spec
+---@param spec_id? string
 ---@return string|vim.VersionRange|nil
-local function resolve_version(spec, idx, range)
+local function resolve_version(spec, idx, range, spec_id)
 	-- lazy.nvim precedence: commit > tag > version > branch.
 	if spec.commit ~= nil then
 		return spec.commit
@@ -245,7 +279,7 @@ local function resolve_version(spec, idx, range)
 	end
 	local v = spec.version
 	if v ~= nil and v ~= false then
-		return range or require("laze.internal.semver").to_semver_range(v, idx)
+		return range or require("laze.internal.semver").to_semver_range(v, idx, spec_id)
 	end
 	return spec.branch
 end
@@ -287,7 +321,15 @@ end
 
 --- Variant identity for `ft`: an ft set as one comparable string ("" = global).
 local function ft_id(value)
-	return value and table.concat(value, "\0") or ""
+	if not value then
+		return ""
+	end
+	-- Length-prefixed: a plain "\0" join collides ({ "a\0b" } vs { "a", "b" }).
+	local parts = {}
+	for i = 1, #value do
+		parts[i] = #value[i] .. ":" .. value[i]
+	end
+	return table.concat(parts, "\0")
 end
 
 --- One variant per (lhs, mode); a `mode` array expands in declaration order. Each variant is an independent trigger
@@ -311,7 +353,17 @@ local function add_to_key_route(route_map, keys, plugin_id, warn)
 				if type(ft) == "string" then
 					ft = { ft }
 				elseif type(ft) == "table" then
-					ft = copy_array(ft)
+					-- Canonical set form: { "lua", "python" } and { "python", "lua" } are the
+					-- same handler, so they must merge into one variant (and one buffer map).
+					local seen_ft, deduped = {}, {}
+					for _, name in ipairs(ft) do
+						if not seen_ft[name] then
+							seen_ft[name] = true
+							deduped[#deduped + 1] = name
+						end
+					end
+					table.sort(deduped)
+					ft = deduped
 				end
 				local variants = route_map[lhs]
 				-- `rhs = false` / vim.NIL removes this plugin's id from
@@ -657,8 +709,9 @@ end
 ---@param warned table<string, boolean>
 ---@param notify fun(id: string, detail: string)
 ---@param warn fun(message: string)
+---@param dev_patterns string[]
 ---@return vim.VersionRange|nil
-local function validate_spec(spec, idx, warned, notify, warn)
+local function validate_spec(spec, idx, warned, notify, warn, dev_patterns)
 	local src = spec[1] or spec.src
 	if not src and not spec.dir and not spec.url then
 		require("laze.internal.diag").spec_at(idx, "missing source — use [1], .src, .dir, or .url")
@@ -678,6 +731,21 @@ local function validate_spec(spec, idx, warned, notify, warn)
 	-- One short call per check; the diagnostic module is required inline so it is parsed only when a message fires.
 	local function err(msg)
 		require("laze.internal.diag").spec(idx, spec_id, msg)
+	end
+
+	if spec.name ~= nil then
+		local reason = invalid_pkg_name(spec.name)
+		if reason then
+			err("name " .. reason)
+		end
+	else
+		local base = spec[1] or spec.src or spec.dir or spec.url
+		if type(base) == "string" then
+			local reason = invalid_pkg_name(derive_name(base))
+			if reason then
+				err("derived name " .. reason)
+			end
+		end
 	end
 
 	warn_unsupported(spec, idx, spec_id, warned, notify)
@@ -806,7 +874,13 @@ local function validate_spec(spec, idx, warned, notify, warn)
 		-- lazy.nvim precedence is commit > tag > version > branch, so only parse a range that can win. The returned object
 		-- is reused by resolve_version. semver is required lazily: most configs never use it. Local checkouts (`dir`, an
 		-- active dev source) ignore version/refs (KD-004), so their ranges are validated but never lowered.
-		if spec.commit == nil and spec.tag == nil and spec.dir == nil and not has_dev_source(spec) then
+		-- A dev.patterns match is an active dev source too, so it likewise ignores
+		-- version (even an invalid range); if dev.fallback later drops it back to
+		-- the remote source, resolve_version parses the range at lowering time.
+		local pattern_dev = spec.dev == nil
+			and spec.dir == nil
+			and matches_dev_pattern(dev_patterns, resolve_src(src, spec.dir, spec.url))
+		if spec.commit == nil and spec.tag == nil and spec.dir == nil and not has_dev_source(spec) and not pattern_dev then
 			version_range = require("laze.internal.semver").to_semver_range(version, idx, spec_id)
 		end
 	end
@@ -839,7 +913,7 @@ end
 ---@param spec any
 ---@param out LazeSpec[]
 ---@param label string
-local function flatten_spec(spec, out, label)
+local function flatten_spec(spec, out, label, active)
 	if type(spec) == "string" then
 		table.insert(out, { spec })
 		return
@@ -849,9 +923,15 @@ local function flatten_spec(spec, out, label)
 	end
 
 	if is_list(spec) then
-		for i = 1, #spec do
-			flatten_spec(spec[i], out, label .. "[" .. i .. "]")
+		active = active or {}
+		if active[spec] then
+			error("compile: " .. label .. " contains a cyclic spec list", 0)
 		end
+		active[spec] = true
+		for i = 1, #spec do
+			flatten_spec(spec[i], out, label .. "[" .. i .. "]", active)
+		end
+		active[spec] = nil
 		return
 	end
 	-- Not a dense 1..n layout (e.g. { [1] = "foo", [3] = "bar" }): ipairs
@@ -983,6 +1063,8 @@ local function compile(specs, opts)
 			error(label .. ": dependencies must be a string, name array, or spec array", 0)
 		end
 		local deps = type(spec.dependencies) == "table" and spec.dependencies or { spec.dependencies }
+		local self_base = spec[1] or spec.src or spec.dir or spec.url
+		local self_name = spec.name or (self_base and derive_name(self_base))
 		local dep_names = {}
 		for i, dep in ipairs(deps) do
 			if type(dep) ~= "string" and type(dep) ~= "table" then
@@ -1004,7 +1086,7 @@ local function compile(specs, opts)
 			local existing_top = (spec_names[dep_name] and dep_name) or (dep_src and spec_srcs[dep_src])
 			local existing_expanded = (dep_src and expanded_srcs[dep_src]) or (expanded_names[dep_name] and dep_name)
 			local target = existing_top or existing_expanded or dep_name
-			if not contains(dep_names, target) then
+			if target ~= self_name and not contains(dep_names, target) then
 				table.insert(dep_names, target)
 				if not existing_top and not existing_expanded then
 					-- Mark before recursing so a cycle references the in-flight spec instead of recursing forever.
@@ -1040,7 +1122,7 @@ local function compile(specs, opts)
 	local warned = {}
 
 	for idx, spec in ipairs(expanded) do
-		local version_range = validate_spec(spec, idx, warned, notify_kd, warn)
+		local version_range = validate_spec(spec, idx, warned, notify_kd, warn, dev_patterns)
 
 		local src = spec[1] or spec.src
 		local dir = spec.dir
@@ -1167,7 +1249,7 @@ local function compile(specs, opts)
 		if dev_src and dev_from_root and dev_fallback and not is_directory(dev_src) then
 			dev_src = nil
 		end
-		local final_src = dev_src or resolved_src
+		local final_src = (norm.dir ~= nil and resolved_src) or dev_src or resolved_src
 
 		-- `dir` plugins are local: vim.pack must not install them (it would
 		-- git-clone the path). The plan loads them by exact rtp path.
@@ -1214,7 +1296,7 @@ local function compile(specs, opts)
 			-- never lower it).
 			local resolved_version
 			if dev_src == nil then
-				resolved_version = resolve_version(spec, idx, version_range)
+				resolved_version = resolve_version(spec, idx, version_range, spec[1] or spec.src or spec.dir or spec.url)
 			end
 			if resolved_version ~= nil then
 				pack_entry.version = resolved_version

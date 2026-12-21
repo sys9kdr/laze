@@ -235,6 +235,11 @@ function M.setup(specs, opts)
 	end)
 	adding = false
 	if not ok then
+		-- The failed setup must not leak into the next one: queued ':'
+		-- builds carry this setup's specs/ctx and would flush against a
+		-- later plan, and the build handler names this setup's plugins.
+		loader:drain_builds()
+		vim.api.nvim_create_augroup("laze_build", { clear = true })
 		error(err)
 	end
 	-- Plugins installed by these adds must not load before their build has produced its artifacts.

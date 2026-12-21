@@ -23,7 +23,7 @@ To load a dep independently, give it its own trigger (e.g. `event = "InsertEnter
 
 ### `[1]` / `src`
 
-Content-aware: absolute and `.`-prefixed paths (`./foo`, `../foo`) are treated as local dirs, `~` expands, `https://`/`git@` URLs as-is, anything else is expanded to `https://github.com/<src>`.
+Content-aware: absolute and `.`-prefixed paths (`./foo`, `../foo`) are treated as local dirs, `~` expands, `http://`/`https://`/`git@` URLs as-is, anything else is expanded to `https://github.com/<src>`.
 A bare relative path like `foo/bar` is NOT a local dir — it becomes a GitHub URL.
 
 ### `name`
@@ -43,8 +43,8 @@ Unknown fields (e.g. `pin`, `data`) are passed through to the `pack` entry for `
 `version` is consumed as a semver range and lowered to a `vim.VersionRange` via `vim.version.range()`; `branch`/`tag`/`commit` are consumed as git refs and lowered to vim.pack's version string.
 Precedence matches lazy.nvim: `commit > tag > version > branch`.
 `version = false` skips the range and falls back to `branch` / the default branch.
-`version` is parsed only when it wins precedence; `dir` plugins do not lower it (lazy.nvim ignores it), but a range is still validated.
-An active dev path (`dev`/`dev_path`) is a local checkout too: `version`/`branch`/`tag`/`commit` are validated but never lowered into the pack entry, so vim.pack cannot check out a ref in your dev clone (lazy.nvim turns `dev` into a local `dir`).
+`version` is parsed only when it wins precedence; `dir` plugins ignore it entirely, including an invalid range (lazy.nvim parity).
+An active dev path (`dev`/`dev_path`) is a local checkout too: `version` is ignored (even an invalid range), and `branch`/`tag`/`commit` are never lowered into the pack entry, so vim.pack cannot check out a ref in your dev clone (lazy.nvim turns `dev` into a local `dir`).
 Unsupported version strings (git refs like `"main"`, commit hashes, multi-ranges like `"1.2 || 1.3"`, and whitespace-separated comparator sets) are rejected with a compile error — use `branch`/`tag`/`commit` for refs.
 vim.pack errors if no tag matches the range; lazy.nvim falls back to the default branch, so use a ref for repos without semver tags.
 
@@ -178,4 +178,4 @@ The default is `false` (use the dev path regardless).
 Explicit `dev = "<path>"` and `dev_path` are never probed.
 
 A dev path is a local checkout, so laze never lowers `version`/`branch`/`tag`/`commit` for it (lazy.nvim treats dev plugins as local `dir`s).
-A semver `version` is still validated at compile time; it just cannot select a tag in your working tree.
+A `version` on a dev spec is ignored entirely (lazy.nvim parity); it cannot select a tag in your working tree.
